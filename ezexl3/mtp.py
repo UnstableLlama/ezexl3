@@ -6,6 +6,8 @@ Wraps the vendored exllamav3 util/convert_mtp.py. Models quantized before
 MTP support was added to exllamav3 don't contain the MTP tensors; the
 output .safetensors file from this stage can be placed alongside a legacy
 quant's other .safetensors files to enable MTP speculative decoding.
+
+mtp_available() tells whether a model directory can load its MTP head.
 """
 
 from __future__ import annotations
@@ -68,3 +70,23 @@ def run_mtp(
     print(" -- To add MTP support to a legacy quant, copy this file alongside")
     print("    the quant's other .safetensors files.")
     return 0
+
+
+def mtp_available(model_dir: str) -> bool:
+    """True when *model_dir* can load an MTP draft head: its architecture
+    registers an "mtp" component and the checkpoint holds tensors for every
+    top-level module of it (legacy quants keep the config fields but not the
+    tensors). Reads config and safetensors headers only; never raises."""
+    try:
+        try:
+            from exllamav3 import Config, Model
+        except ImportError:
+            from exllamav3.model import Config, Model
+
+        config = Config.from_directory(model_dir)
+        if "mtp" not in config.model_classes:
+            return False
+        mtp_model = Model.from_config(config, component="mtp")
+        return all(config.stc.list_tensors(m.key) for m in mtp_model.modules)
+    except Exception:
+        return False

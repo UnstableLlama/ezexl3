@@ -927,7 +927,7 @@ def create_app() -> web.Application:
     app.router.add_post("/api/chat/launch", handle_chat_launch)
     app.router.add_get("/api/config", handle_config_get)
     app.router.add_post("/api/config", handle_config_set)
-    app.router.add_static("/", STATIC_DIR, show_index=False, append_version=True)
+    app.router.add_static("/", STATIC_DIR, show_index=False, append_version=True, follow_symlinks=True)
 
     return app
 

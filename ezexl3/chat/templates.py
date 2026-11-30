@@ -7,6 +7,8 @@
 # These templates define how conversation history is formatted for each model
 # family before being sent to the model for inference.
 
+import re
+
 
 class PromptFormat:
     description = ""
@@ -713,7 +715,7 @@ class PromptFormat_gemma4(PromptFormat):
             context += f"<|turn>user\n{u}<turn|>\n"
             context += f"<|turn>model\n"
             if a is not None:
-                context += f"{a}<turn|>\n"
+                context += f"{_strip_gemma4_thought(a)}<turn|>\n"
         return context
 
     def add_bos(self):
@@ -728,6 +730,21 @@ class PromptFormat_gemma4(PromptFormat):
 
     def thinktag(self):
         return "<|channel>thought", "<channel|>"
+
+
+def _strip_gemma4_thought(text):
+    """Drop the thought block from a finished Gemma 4 reply.
+
+    Gemma 4 keeps only the current turn's thinking; the stock template's
+    strip_thinking() removes it from every earlier assistant turn. Stored
+    replies here begin after the prefilled ``<|channel>thought`` opener, so
+    the block may be an orphan ``plan<channel|>answer`` as well as a full
+    ``<|channel>thought\\nplan<channel|>answer``.
+    """
+    text = re.sub(r"<\|channel>.*?<channel\|>", "", text, flags=re.DOTALL)
+    if "<channel|>" in text:
+        text = text.rsplit("<channel|>", 1)[1]
+    return text.strip()
 
 
 class PromptFormat_gemma4_nothink(PromptFormat_gemma4):

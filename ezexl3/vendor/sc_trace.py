@@ -13,7 +13,7 @@ import zlib
 import torch
 from safetensors.torch import save_file
 
-from exllamav3 import Generator, Job, model_init
+from exllamav3 import Cache, CacheLayer_fp16, CacheLayer_quant, Config, Generator, Job, Model, model_init
 from exllamav3.util.progress import ProgressBar
 from eval.qbench_prompts import clean_response_for_context, DEFAULT_TEMPLATE_VARS
 
@@ -33,6 +33,11 @@ conversion of all lower-bitrate quants of the same model.
 
 If the seed set alone doesn't reach the token target, additional epochs re-run the same
 conversations with different per-job sampling seeds.
+
+On recurrent/hybrid models, and SWA models in the default recurrent SWA mode, -ambs (recurrent
+state slots = concurrent generation jobs) defaults to as many slots as fit in free VRAM next to
+the weights and the KV cache, capped at 32; upstream's fixed 32 can exceed VRAM on large models.
+Pass -ambs explicitly to override.
 """
 
 # (seed prompt, [follow-ups]). Follow-ups deepen the same conversation; most conversations are
@@ -595,6 +600,96 @@ col_blue = "[34;1m"
 col_green = "[32;1m"
 
 
+# ezexl3 vendor patch: -ambs sizes the recurrent state slots, and the generator clamps its batch
+# to that count. Upstream sc_trace.py defaults it to 32 for every model, but one slot can cost
+# over a GiB (the 50 SWA layers of a Gemma 4 31B: 1.17 GiB each), so the default is however many
+# slots fit in free VRAM next to the weights and the KV cache (and, with -mtp, the MTP head and its
+# draft cache), capped at 32. Non-recurrent models have no state slots and batch freely, so they
+# keep exllamav3's default of 1.
+RECURRENT_BATCH_SLOTS = 32
+AUTOSPLIT_RESERVE_GIB = 0.5   # exllamav3's default reserve_per_device
+SLOT_FIT_HEADROOM_GIB = 2.0   # per device, beyond the reserve: autosplit closes a device below its largest
+                              # transient + margin (~1.1 GiB here), plus up to a layer lost at each split
+
+
+def cache_max_history(args, draft_model = None):
+    """The max_history model_init.init gives the cache. Recurrent state slots keep max_history + 1
+    snapshots to roll back rejected draft tokens, so an MTP head (draft size 4) makes each slot 5x
+    larger."""
+    ndt = getattr(args, "num_draft_tokens", None) or 0
+    return max(
+        draft_model.caps.get("default_draft_size", 4) if draft_model else 0,
+        ndt,
+        4 if (getattr(args, "ngram_match_min", None) and not ndt) else 0,
+    )
+
+
+def probe_cache(model, args, max_history = 0):
+    """The cache model_init.init will build, on a never-loaded model, so nothing is allocated.
+    max_batch_size = 1 makes its recurrent states measure a single slot."""
+    if args.cache_quant is None:
+        return Cache(model, max_num_tokens = args.cache_size, layer_type = CacheLayer_fp16,
+                     max_history = max_history, max_batch_size = 1)
+    bits = [int(b) for b in args.cache_quant.split(",")]
+    k_bits, v_bits = (bits[0], bits[0]) if len(bits) == 1 else bits
+    return Cache(model, max_num_tokens = args.cache_size, layer_type = CacheLayer_quant,
+                 k_bits = k_bits, v_bits = v_bits, compand_a = args.cache_compand_a,
+                 max_history = max_history, max_batch_size = 1)
+
+
+def device_budgets(args):
+    """Bytes each visible device can give the load: free VRAM, capped by an explicit -gs, minus
+    exllamav3's autosplit reserve and headroom for load-time transients."""
+    GiB = 1024 ** 3
+    free = [torch.cuda.mem_get_info(i)[0] for i in range(torch.cuda.device_count())]
+    if args.gpu_split and args.gpu_split != "auto":
+        split = [float(gb) * GiB for gb in args.gpu_split.split(",")]
+        free = [min(f, s) for f, s in zip(free, split)]
+    return [f - (AUTOSPLIT_RESERVE_GIB + SLOT_FIT_HEADROOM_GIB) * GiB for f in free]
+
+
+def resident_bytes(model, cache):
+    """Weights plus KV cache bytes the load will place on the GPUs."""
+    _, head_bpw, vram_bits = model.get_storage_info()
+    weights = vram_bits / 8   # Linear + head bytes from the checkpoint; embeddings stay on CPU
+    if head_bpw == 0:         # tied lm_head: materialized from the embedding in fp16 at load
+        weights += sum(m.weights_numel() for m in model if m.key.endswith("lm_head")) * 2
+    kv = sum(l.storage_size() + l.overhead_size() for l in cache.layers.values())
+    return weights, kv
+
+
+def fit_batch_slots(model, cache, budgets, cap = RECURRENT_BATCH_SLOTS, draft = None):
+    """Recurrent state slots that fit next to the weights and the KV cache, in [1, cap].
+    draft = (draft_model, draft_cache) also reserves room for an MTP head and its cache."""
+    GiB = 1024 ** 3
+    per_slot = sum(s.storage_size() for s in cache.recurrent_layers.values())
+    weights, kv = resident_bytes(model, cache)
+    draft_bytes = sum(resident_bytes(*draft)) if draft else 0
+    usable = sum(max(0, b) for b in budgets)
+    slots = max(1, min(cap, int((usable - weights - kv - draft_bytes) // per_slot)))
+    print(f" -- Recurrent/hybrid model: -ambs defaults to {slots} state slots ({per_slot / GiB:.2f} GiB "
+          f"each; {usable / GiB:.1f} GiB usable VRAM - {weights / GiB:.1f} weights - {kv / GiB:.1f} KV "
+          + (f"cache - {draft_bytes / GiB:.1f} MTP draft; cap {cap})" if draft else f"cache; cap {cap})"))
+    return slots
+
+
+def default_batch_slots(args):
+    """Resolve the -ambs default from the model's module tree; no weights are loaded."""
+    config = Config.from_directory(args.model_dir, layer_map = args.layer_map)
+    model = Model.from_config(config, swa_full = args.swa_full)
+    if not model.get_recurrent_layers():
+        return 1
+    mtp_model = None
+    draft = None
+    if getattr(args, "mtp", False):
+        # model_init.init loads the MTP head with the main config and gives it its own cache
+        mtp_model = Model.from_config(config, swa_full = args.swa_full, component = "mtp")
+    max_history = cache_max_history(args, mtp_model)
+    if mtp_model is not None:
+        draft = (mtp_model, probe_cache(mtp_model, args))   # built without max_history
+    return fit_batch_slots(model, probe_cache(model, args, max_history), device_budgets(args), draft = draft)
+
+
 @torch.inference_mode()
 def main(args):
     model, config, cache, tokenizer, draft_model, draft_config, draft_cache = model_init.init(args)
@@ -734,26 +829,38 @@ def main(args):
     print(f" -- {len(rows)} trace rows, {total_in:,} context + {total_out:,} response tokens "
           f"-> {args.output}")
 
-    # Packed calibration rows: each trace row's exact model-visible stream (templated context +
-    # sampled response), row order shuffled for mixing, concatenated and sliced to fixed width
+    # Packed calibration rows: one row per trace row, its exact model-visible stream (templated
+    # context + sampled response) from position 0, truncated to cal_cols and right-padded, with
+    # the true lengths alongside. Rows are never sliced out of a concatenated stream: instruction
+    # models (Gemma4-it) need every row to start with BOS + system prompt + whole turns, and a
+    # window cut mid-conversation makes them wildly unstable. Row order shuffled for mixing
     cal_out = args.cal_out or os.path.splitext(args.output)[0] + ".safetensors"
     order = list(range(len(rows)))
     random.Random(args.seed).shuffle(order)
-    stream = []
-    for i in order:
-        stream += rows[i]["input_ids"] + rows[i]["response_ids"]
-    n_rows = len(stream) // args.cal_cols
-    if args.cal_rows and n_rows > args.cal_rows:
-        n_rows = args.cal_rows
-    packed = torch.tensor(stream[:n_rows * args.cal_cols], dtype = torch.long)
-    packed = packed.view(n_rows, args.cal_cols)
-    save_file({"input_ids": packed}, cal_out)
-    print(f" -- {n_rows} calibration rows x {args.cal_cols} tokens -> {cal_out}")
+    if args.cal_rows and len(order) > args.cal_rows:
+        order = order[:args.cal_rows]
+    n_rows = len(order)
+    packed = torch.zeros((n_rows, args.cal_cols), dtype = torch.long)
+    lengths = torch.zeros((n_rows,), dtype = torch.long)
+    for r, i in enumerate(order):
+        ids = (rows[i]["input_ids"] + rows[i]["response_ids"])[:args.cal_cols]
+        packed[r, :len(ids)] = torch.tensor(ids, dtype = torch.long)
+        lengths[r] = len(ids)
+    save_file({"input_ids": packed, "lengths": lengths}, cal_out)
+    print(f" -- {n_rows} calibration rows x up to {args.cal_cols} tokens (mean {lengths.float().mean():.0f}, "
+          f"{int((lengths == args.cal_cols).sum())} truncated) -> {cal_out}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(allow_abbrev = False)
-    model_init.add_args(parser, default_cache_size = 131072, add_draft_model_args = True)
+    model_init.add_args(parser, default_cache_size = 131072, add_draft_model_args = True, default_autosplit_max_batch_size = 32)
+    # ezexl3 vendor patch: -ambs is resolved per model after parsing, see default_batch_slots
+    parser.set_defaults(autosplit_max_batch_size = None)
+    for action in parser._actions:
+        if "-ambs" in action.option_strings:
+            action.help = ("Max batch size to account for when loading in autosplit mode, and the "
+                           "recurrent state slot count (default: on recurrent/hybrid/SWA models as "
+                           f"many as fit in free VRAM, up to {RECURRENT_BATCH_SLOTS}; else 1)")
     parser.add_argument("-o", "--output", type = str, required = True, help = "Output trace (JSON, qbench-compatible)")
     parser.add_argument("-co", "--cal_out", type = str, default = None, help = "Output packed calibration rows (safetensors), default: derived from --output")
     parser.add_argument("-cr", "--cal_rows", type = int, default = 250, help = "Calibration rows to pack, default: 250")
@@ -763,4 +870,7 @@ if __name__ == "__main__":
     parser.add_argument("--max_epochs", type = int, default = 4, help = "Max passes over the seed set (later epochs resample with different seeds), default: 4")
     parser.add_argument("--seed", type = int, default = 0, help = "Base RNG seed (per-job seeds derive from it)")
     parser.add_argument("-tv", "--template_vars", type = json.loads, default = {}, help = 'JSON dict of chat template variables, merged over the defaults')
-    main(parser.parse_args())
+    args = parser.parse_args()
+    if args.autosplit_max_batch_size is None:
+        args.autosplit_max_batch_size = default_batch_slots(args)
+    main(args)

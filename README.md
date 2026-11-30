@@ -81,7 +81,7 @@ ezexl3 quantize -m /path/to/base_model -b 2,2.5,3,4,5,6 -d 0,1
 ezexl3 repo -m /path/to/base_model -b 4.07 -sc -scd /path/to/6bpw_quant -d 0
 ```
 
-The dashboard's BPW controls expose `-hq` for selected targets, plus global `-sc` and `-pm` toggles. `-sc` applies self-calibration to every requested BPW in the form; `-pm` enables exllamav3's parallel-module conversion for MoE models. The CLI supports selecting individual BPWs for `-hq` and `-sc`, or using either flag bare to apply it to all targets.
+The dashboard's BPW controls expose `-hq` for selected targets, plus a global `-sc` toggle, which applies self-calibration to every requested BPW in the form. The CLI supports selecting individual BPWs for `-hq` and `-sc`, or using either flag bare to apply it to all targets.
 
 | Option | Control |
 | --- | --- |
@@ -115,6 +115,8 @@ ezexl3 repo -m /path/to/base_model -b 2,3,4 -sc -scd /path/to/6bpw_quant -d 0,1
 ```
 
 Use **SC Trace Generation Model** in the dashboard or `-scd` / `--sc-donor` on the CLI to select your calibration donor explicitly.
+
+If you already have a calibration trace, point **SC Existing Trace** or `-sct` / `--sc-trace` at it and trace generation is skipped. It takes the packed `.safetensors` written by `sc_trace.py -co`, or a directory holding `cal_trace.safetensors`, such as another model's `selfcal/` folder. The trace is read from where it is.
 
 Stages save their work under `<model>/selfcal/`. Sensitivity measurement loads the full model when memory permits or streams one module at a time, keeping activation caches and reference logits in system RAM. With multiple GPUs, independent workers share the measurement work and merge their checkpoints. Completed worker results can be reused after changing GPU count.
 
@@ -245,7 +247,7 @@ Use `--no-prompt` / `-np` for unattended metadata defaults. `--no-verify` / `-nv
 Pass additional conversion arguments through `--quant-args --`. Normal CLI options must come first because a passthrough block consumes arguments until the next passthrough block:
 
 ```bash
-ezexl3 repo -m /path/to/base_model -b 4 -np --quant-args -- -pm
+ezexl3 repo -m /path/to/base_model -b 4 -np --quant-args -- -cr 500
 ```
 
 `--measure-args -- -r 200 -d 0` controls the older measurement path when using `--legacy-measure`. For qbench, use its named options such as `--dataset`, `--trace`, `--rows`, and `--length` on `measure` or `qbench`.

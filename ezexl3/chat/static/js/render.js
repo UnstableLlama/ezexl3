@@ -54,10 +54,30 @@ function normalizeMuseChain(text) {
     .replace(/<\|eot\|>\s*$/, '');
 }
 
+// Gemma 4 thinks in "<|channel>thought\n…<channel|>". Map it onto <think>
+// markup. An empty block (thinking off) folds to nothing. In "gemma4" mode
+// with think on, ezexl3 prefills the opener, so the reply carries only the
+// close: a <channel|> with no opener before it means the plan began at the
+// start of the text.
+function normalizeGemma4Channel(text) {
+  text = text.replace(/<\|channel>thought\s*<channel\|>/g, '');
+  const close = text.indexOf('<channel|>');
+  const open = text.indexOf('<|channel>');
+  if (close !== -1 && (open === -1 || open > close)) {
+    text = '<think>' + text.replace(/^\s+/, '');
+  }
+  return text
+    .replace(/<\|channel>thought\n?/g, '<think>')
+    .replace(/<channel\|>/g, '</think>');
+}
+
 function processThinkTags(text) {
   if (typeof settings !== 'undefined' && settings &&
       (settings.mode || '').startsWith('muse')) {
     text = normalizeMuseChain(text);
+  }
+  if (text.includes('<|channel>') || text.includes('<channel|>')) {
+    text = normalizeGemma4Channel(text);
   }
   let html = '';
   let remaining = text;

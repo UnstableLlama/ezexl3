@@ -508,6 +508,8 @@ def run_repo(
     opt_bpws: Optional[set] = None,
     sc_bpws: Optional[set] = None,
     sc_donor: Optional[str] = None,
+    sc_trace: Optional[str] = None,
+    frac_bpws: Optional[set] = None,
     head_bits: Optional[int] = None,
 ) -> int:
     bpw_plan = _plan_repo_bpws(bpws, opt_bpws=opt_bpws, sc_bpws=sc_bpws)
@@ -623,6 +625,8 @@ def run_repo(
                 head_bits=head_bits,
                 write_logs=write_logs,
                 trace_donor=sc_donor,
+                trace=sc_trace,
+                frac_bpws=frac_bpws,
             )
             # Verify each self-calibrated BPW
             for sc_bpw in selfcal_bpws:
@@ -739,6 +743,8 @@ def run_repo(
                 head_bits=head_bits,
                 write_logs=write_logs,
                 trace_donor=sc_donor,
+                trace=sc_trace,
+                frac_bpws=frac_bpws,
             )
 
         # Stage 2: optimized optimize

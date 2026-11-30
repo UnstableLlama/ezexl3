@@ -1,5 +1,5 @@
 # perf.py - Vendored from turboderp-org/exllamav3
-# Source: https://raw.githubusercontent.com/turboderp-org/exllamav3/dev/eval/perf.py
+# Source: https://raw.githubusercontent.com/turboderp-org/exllamav3/master/eval/perf.py
 # Vendored for pip-installable distribution (eval/ is not included in exllamav3 wheel)
 # NOTE: temporarily tracking dev (not master) for exllamav3 v1.0.0 prep; revert to master once v1.0.0 merges to master.
 import sys, os

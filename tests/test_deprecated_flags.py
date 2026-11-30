@@ -23,6 +23,11 @@ class RemovedFlagTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             cli.main(argv)
 
+    def test_repo_and_quantize_reject_pm(self):
+        for sub in ("repo", "quantize"):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                cli.main([sub, "-m", "/tmp/model", "-b", "2", "-pm"])
+
     def test_measure_rejects_exllamav3_root(self):
         argv = ["measure", "-m", "/tmp/model", "-b", "2", "--exllamav3-root", "/tmp/exl3"]
         with self.assertRaises(SystemExit):

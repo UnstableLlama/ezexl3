@@ -210,7 +210,7 @@ function createFieldEl(field) {
     input.type = "text";
     input.className = "form-input";
     input.id = `field-${field.name}`;
-    input.placeholder = "/path/to/model";
+    input.placeholder = field.placeholder || "/path/to/model";
     // Restore saved model directory
     if (field.name === "models" && savedConfig.last_model_dir) {
       input.value = savedConfig.last_model_dir;
@@ -263,7 +263,26 @@ function createFieldEl(field) {
     input.id = `field-${field.name}`;
     if (field.placeholder) input.placeholder = field.placeholder;
     if (field.default !== undefined) input.value = field.default;
-    row.appendChild(input);
+    if (field.stripFlag) {
+      // "Strip" sits beside the bits input: when checked the component is
+      // removed from the quant, so its bitrate no longer applies.
+      const wrap = document.createElement("div");
+      wrap.className = "strip-wrap";
+      const strip = document.createElement("label");
+      strip.className = "strip-check";
+      strip.title = field.stripHelp || "";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.id = `strip-${field.name}`;
+      cb.addEventListener("change", () => row.classList.toggle("field-stripped", cb.checked));
+      strip.appendChild(cb);
+      strip.appendChild(document.createTextNode("Strip"));
+      wrap.appendChild(input);
+      wrap.appendChild(strip);
+      row.appendChild(wrap);
+    } else {
+      row.appendChild(input);
+    }
   } else if (field.type === "csv" && field.bpwPaintFlags) {
     // Tokenized BPW input with paint-mode flag highlighting
     const wrap = document.createElement("div");
@@ -343,7 +362,7 @@ function isValidBpw(s) {
 let activePaint = null;
 
 function togglePaintMode(fieldName, flagName, btn) {
-  // Only clear the paint-mode buttons. Global toggles (e.g. -pm) own their
+  // Only clear the paint-mode buttons. Global toggles (e.g. -sc) own their
   // own active state via bpwGlobalState and must not be wiped here.
   const paintBtns = btn.parentElement.querySelectorAll(".bpw-paint-btn:not(.bpw-paint-btn-global)");
 
@@ -377,12 +396,11 @@ function rebuildBpwTokens(fieldName, paintFlags) {
 
   display.innerHTML = "";
 
-  // Global toggles apply to every token rather than being painted on one
-  // at a time: -pm shows as a white glow, the rest (e.g. -sc) fold into
-  // each token's stripe pattern alongside whatever was painted on it.
+  // Global toggles (e.g. -sc) apply to every token rather than being painted
+  // on one at a time: they fold into each token's stripe pattern alongside
+  // whatever was painted on it.
   const globalSet = bpwGlobalState[fieldName] || new Set();
-  const pmActive = globalSet.has("pm");
-  const globalStripes = [...globalSet].filter(n => n !== "pm");
+  const globalStripes = [...globalSet];
 
   const validParts = parts.filter(isValidBpw);
   validParts.forEach((bpw, idx) => {
@@ -392,9 +410,14 @@ function rebuildBpwTokens(fieldName, paintFlags) {
     token.dataset.bpw = bpw;
     token.title = "click a color then click me";
 
-    // Apply flag colors — painted flags plus any global stripe flags
-    const flags = new Set([...(bpwFlagState[fieldName][bpw] || []), ...globalStripes]);
-    applyTokenColor(token, flags, paintFlags, pmActive);
+    // Apply flag colors — painted flags plus any global stripe flags, skipping
+    // globals that don't reach this BPW (-frac stops at 4)
+    const tokenStripes = globalStripes.filter(n => {
+      const pf = paintFlags.find(p => p.name === n);
+      return !(pf && pf.maxBpw && parseFloat(bpw) > pf.maxBpw);
+    });
+    const flags = new Set([...(bpwFlagState[fieldName][bpw] || []), ...tokenStripes]);
+    applyTokenColor(token, flags, paintFlags);
 
     token.addEventListener("mousedown", (e) => {
       if (jobRunning) return;
@@ -418,6 +441,8 @@ function rebuildBpwTokens(fieldName, paintFlags) {
   const paintWrap = document.createElement("div");
   paintWrap.className = "bpw-paint-buttons";
   for (const pf of paintFlags) {
+    // Dependent toggles (-frac) only appear once their parent (-sc) is on
+    if (pf.showWhenGlobal && !globalSet.has(pf.showWhenGlobal)) continue;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "bpw-paint-btn";
@@ -429,7 +454,7 @@ function rebuildBpwTokens(fieldName, paintFlags) {
     if (pf.tooltip) btn.title = pf.tooltip;
     if (jobRunning) btn.disabled = true;
     if (pf.isGlobal) {
-      // Global toggle (e.g. -pm) — independent on/off, not paint mode.
+      // Global toggle (e.g. -sc) — independent on/off, not paint mode.
       if (bpwGlobalState[fieldName]?.has(pf.name)) {
         btn.classList.add("active");
       }
@@ -440,8 +465,14 @@ function rebuildBpwTokens(fieldName, paintFlags) {
         const set = bpwGlobalState[fieldName];
         const turningOn = !set.has(pf.name);
         if (turningOn) set.add(pf.name);
-        else set.delete(pf.name);
-        // Rebuild so the token glow + button active state stay in sync
+        else {
+          set.delete(pf.name);
+          // Turning -sc off takes its dependents (-frac) with it
+          for (const dep of paintFlags) {
+            if (dep.showWhenGlobal === pf.name) set.delete(dep.name);
+          }
+        }
+        // Rebuild so the token stripes + button active state stay in sync
         rebuildBpwTokens(fieldName, paintFlags);
         // -sc needs a low-distortion model to sample its calibration trace
         // from. It always runs, but with nothing >= 6 bpw around it falls back
@@ -552,7 +583,7 @@ function lighten(hex, amount) {
   return `#${nr.toString(16).padStart(2,"0")}${ng.toString(16).padStart(2,"0")}${nb.toString(16).padStart(2,"0")}`;
 }
 
-function applyTokenColor(token, flags, paintFlags, pmActive = false) {
+function applyTokenColor(token, flags, paintFlags) {
   // Reset every style this function might set, so consecutive rebuilds
   // never leave stale visual state on a token.
   token.style.backgroundColor = "";
@@ -563,12 +594,6 @@ function applyTokenColor(token, flags, paintFlags, pmActive = false) {
   token.style.outlineOffset = "";
   token.style.boxShadow = "";
   token.classList.remove("bpw-token-flagged");
-
-  // -pm is a global toggle, not per-token, but we render its visual signal
-  // (a soft white glow) on every token whenever the flag is on.
-  if (pmActive) {
-    token.style.boxShadow = "0 0 6px 1px rgba(255, 255, 255, 0.55)";
-  }
 
   if (flags.size === 0) return;
 
@@ -591,9 +616,13 @@ function applyTokenColor(token, flags, paintFlags, pmActive = false) {
 }
 
 // Accessibility: stripe angle distinguishes the flags without relying on
-// color alone. -hq = horizontal, -sc = diagonal.
+// color alone. -hq = horizontal, -sc = diagonal, -frac = the other diagonal
+// (so -sc + -frac tokens cross-hatch).
 function stripeAngle(flagName) {
-  return flagName === "hq" ? "180deg" : flagName === "sc" ? "45deg" : "90deg";
+  if (flagName === "hq") return "180deg";
+  if (flagName === "sc") return "45deg";
+  if (flagName === "frac") return "135deg";
+  return "90deg";
 }
 
 function getBpwFlags(fieldName) {
@@ -672,6 +701,15 @@ function collectArgs() {
       continue;
     }
 
+    // A stripped component replaces its bits flag with the strip flag
+    if (field.stripFlag) {
+      const stripCb = document.getElementById(`strip-${field.name}`);
+      if (stripCb && stripCb.checked) {
+        args.push(field.stripFlag);
+        continue;
+      }
+    }
+
     // Skip toggleable fields that are toggled off
     if (field.toggleable) {
       const toggleCb = document.getElementById(`toggle-${field.name}`);
@@ -703,13 +741,14 @@ function collectArgs() {
       }
       args.push(field.flag, csv);
       // Emit per-BPW paint flags (e.g. -hq 4,6 -sc 2.5)
-      // and collect any global toggles (e.g. -pm) to append at the end.
+      // and collect any global toggles (e.g. -sc) to append at the end.
       if (field.bpwPaintFlags) {
         const flagState = getBpwFlags(field.name);
         const globalSet = bpwGlobalState[field.name] || new Set();
         for (const pf of field.bpwPaintFlags) {
           if (pf.isGlobal) {
-            if (globalSet.has(pf.name)) args.push(pf.flag);
+            const parentOn = !pf.showWhenGlobal || globalSet.has(pf.showWhenGlobal);
+            if (globalSet.has(pf.name) && parentOn) args.push(pf.flag);
             continue;
           }
           const flagged = Object.entries(flagState)

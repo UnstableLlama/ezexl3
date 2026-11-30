@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from typing import Dict, List, Optional
 
@@ -94,6 +95,30 @@ def _trace_summary(path: str) -> str:
     return f"{len(rows):,} rows, {inputs:,} input + {outputs:,} response tokens; longest row {max_length:,}"
 
 
+# Per-GPU room on top of an even share of the weights, for the KV cache,
+# recurrent state, the warmup's full-chunk forward and its graph workspaces
+_SPLIT_HEADROOM_GIB = 4.0
+
+
+def _balanced_split(model_dir: str, devices: List[int]) -> Optional[str]:
+    """A -gs value that gives each GPU an even share of the weights plus
+    headroom, capped 1 GiB under the card's size. None without CUDA."""
+    # nvidia-smi, not torch: devices are physical indices (they become the
+    # child's CUDA_VISIBLE_DEVICES), and the parent shouldn't touch CUDA
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, check=True, timeout=30,
+        ).stdout
+        mib = {int(i): float(t) for i, t in (line.split(",") for line in out.strip().splitlines())}
+        totals = [mib[d] / 1024 for d in devices]
+    except Exception:
+        return None
+    from ezexl3.catbench import _safetensors_size_gib
+    share = _safetensors_size_gib(model_dir) / len(devices) + _SPLIT_HEADROOM_GIB
+    return ",".join(f"{min(share, t - 1.0):.2f}" for t in totals)
+
+
 def ensure_eval_trace(model_dir: str, device: int, trace_devices: Optional[List[int]] = None) -> str:
     """Reuse a dedicated eval trace, or generate one with upstream's eval prompts."""
     for rel in _TRACE_CANDIDATES:
@@ -107,7 +132,9 @@ def ensure_eval_trace(model_dir: str, device: int, trace_devices: Optional[List[
         print(f" -- Reusing dedicated evaluation trace: {path}")
         return path
 
-    from ezexl3.repo_selfcal import _TRACE_DONOR_MIN_BPW, _find_trace_donor, _run_script
+    from ezexl3.repo_selfcal import (
+        _TRACE_DONOR_MIN_BPW, ScriptFailed, _find_trace_donor, _is_oom, _run_script,
+    )
 
     donor = _find_trace_donor(model_dir) or model_dir
     devices = list(trace_devices) if trace_devices is not None else [device]
@@ -122,12 +149,25 @@ def ensure_eval_trace(model_dir: str, device: int, trace_devices: Optional[List[
     if donor == model_dir:
         print(f" -- No completed >= {_TRACE_DONOR_MIN_BPW:g} bpw donor found; using the base model (full generation load across the selected GPUs).")
     tmp = path + ".tmp"
-    _run_script(
-        [sys.executable, _TRACE_SCRIPT, "-m", donor, "-o", tmp,
-         "--min_tokens", "20000", "--max_new_tokens", "4096", "--tool_frac", "0.3"],
-        env_extra={"CUDA_VISIBLE_DEVICES": visible_devices},
+    cmd = [sys.executable, _TRACE_SCRIPT, "-m", donor, "-o", tmp,
+           "--min_tokens", "20000", "--max_new_tokens", "4096", "--tool_frac", "0.3"]
+    run = lambda c: _run_script(
+        c, env_extra={"CUDA_VISIBLE_DEVICES": visible_devices},
         log_path=os.path.join(os.path.dirname(path), "eval_trace.log"),
     )
+    try:
+        run(cmd)
+    except ScriptFailed as e:
+        # exllamav3's autosplit fills GPU 0 until a single-chunk test forward
+        # stops fitting, so a quant that nearly fills one card lands there
+        # alone and the post-load warmup (a full chunk plus graph workspaces)
+        # then runs out. Retry once with the weights spread evenly.
+        split = _balanced_split(donor, devices) if _is_oom(e) and len(devices) > 1 else None
+        if split is None:
+            raise
+        print(f" !! Trace generation ran out of VRAM with the automatic split; "
+              f"retrying with an even split across GPUs {visible_devices} (-gs {split})")
+        run(cmd + ["-gs", split])
     _trace_summary(tmp)
     os.replace(tmp, path)
     print(f" -- Saved evaluation trace: {path}; later runs reuse these same samples.")

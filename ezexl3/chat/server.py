@@ -77,7 +77,7 @@ def create_app(engine: ChatEngine) -> web.Application:
     app.router.add_get("/api/ratings", handle_ratings_get)
     app.router.add_post("/api/rate", handle_rate)
     app.router.add_post("/api/ratings/bulk", handle_ratings_bulk)
-    app.router.add_static("/", STATIC_DIR, show_index=False, append_version=True)
+    app.router.add_static("/", STATIC_DIR, show_index=False, append_version=True, follow_symlinks=True)
 
     return app
 

@@ -4,6 +4,7 @@ AST loading avoids importing exllamav3's CUDA extension on CPU-only test hosts.
 Only its external dependencies are replaced; the measurement functions run unchanged.
 """
 import ast
+import io
 from collections import defaultdict
 from contextlib import contextmanager
 import json
@@ -120,6 +121,11 @@ def harness(monkeypatch):
 
     namespace = dict(torch=torch, contextmanager=contextmanager, defaultdict=defaultdict,
                      math=math, os=os, json=json, zlib=zlib, Linear=Linear, LinearFP16=FP16,
+                     # Grouped-target module types: the toy model has none, so every Linear
+                     # stays a single-member target
+                     **{name: type(name, (), {}) for name in (
+                         "Attention", "SlidingAttention", "GatedDeltaNet", "GatedMLP",
+                         "BlockSparseMLP")},
                      Model=Model, Config=SimpleNamespace(from_directory=lambda _: config),
                      Tokenizer=SimpleNamespace(from_config=lambda _: SimpleNamespace(actual_vocab_size=3)),
                      compute_kl_div=kld, finalize_capture_H=finalize, had_k=2,
@@ -224,6 +230,23 @@ def test_sysmem_budget_prefers_explicit_limit(harness, monkeypatch):
     budget = ns["sysmem_budget"]
     assert budget(2.5) == int(2.5 * 1024 ** 3)
     assert budget(None) > 0
+
+
+def test_sysmem_budget_splits_available_between_workers(harness):
+    ns, _ = harness
+    budget = ns["sysmem_budget"]
+    GiB = 1024 ** 3
+    meminfo = f"MemTotal: {200 * GiB // 1024} kB\nMemAvailable: {100 * GiB // 1024} kB\n"
+    ns["open"] = lambda *a, **k: io.StringIO(meminfo)   # shadows the builtin for the script
+    try:
+        assert budget(None) == 50 * GiB
+        assert budget(None, workers=2) == 25 * GiB
+        # The other worker's copy of the cached states may not be resident yet
+        assert budget(None, workers=2, fixed_bytes=20 * GiB) == 20 * GiB
+        assert budget(None, workers=4, fixed_bytes=40 * GiB) == 0   # one module per pass
+        assert budget(2.5, workers=2, fixed_bytes=20 * GiB) == int(2.5 * GiB)   # explicit: per worker
+    finally:
+        del ns["open"]
 
 
 @pytest.mark.parametrize("free_gib,expected_loads", [(1, 0), (100, 1)])
