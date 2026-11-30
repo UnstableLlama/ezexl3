@@ -56,17 +56,21 @@ class SelfcalDiscoveryTests(unittest.TestCase):
     def test_trace_donor_prefers_highest_quant_at_or_above_min(self):
         with tempfile.TemporaryDirectory() as model_dir:
             _make_quant_dir(model_dir, "2")
-            five = _make_quant_dir(model_dir, "5")
+            _make_quant_dir(model_dir, "5")  # below the 6 bpw floor
             six = _make_quant_dir(model_dir, "6")
+            eight = _make_quant_dir(model_dir, "8")
             os.makedirs(os.path.join(model_dir, "w-4"))  # ignored: no config
+            self.assertEqual(repo_selfcal._find_trace_donor(model_dir), eight)
+            os.remove(os.path.join(eight, "config.json"))
             self.assertEqual(repo_selfcal._find_trace_donor(model_dir), six)
             os.remove(os.path.join(six, "config.json"))
-            self.assertEqual(repo_selfcal._find_trace_donor(model_dir), five)
+            self.assertIsNone(repo_selfcal._find_trace_donor(model_dir))
 
     def test_trace_donor_none_when_only_low_bpw_quants(self):
         with tempfile.TemporaryDirectory() as model_dir:
             _make_quant_dir(model_dir, "2")
             _make_quant_dir(model_dir, "4.5")
+            _make_quant_dir(model_dir, "5.5")
             self.assertIsNone(repo_selfcal._find_trace_donor(model_dir))
 
     def test_probe_anchor_is_lowest_integer_quant(self):
@@ -81,9 +85,19 @@ class SelfcalDiscoveryTests(unittest.TestCase):
             _make_quant_dir(model_dir, "2.5")
             self.assertIsNone(repo_selfcal._find_probe_anchor(model_dir))
 
+    def test_probe_anchor_skips_fine_quants(self):
+        # A 6/8 bpw anchor injects noise below the fp16 KLD floor; better none
+        with tempfile.TemporaryDirectory() as model_dir:
+            _make_quant_dir(model_dir, "6")
+            _make_quant_dir(model_dir, "8")
+            self.assertIsNone(repo_selfcal._find_probe_anchor(model_dir))
+            two = _make_quant_dir(model_dir, "2")
+            self.assertEqual(repo_selfcal._find_probe_anchor(model_dir), ("2", two))
+
 
 class SelfcalStageTests(unittest.TestCase):
-    def _run(self, model_dir, sc_bpws, head_bits=None, run_script_fn=None, devices=None):
+    def _run(self, model_dir, sc_bpws, head_bits=None, run_script_fn=None, devices=None,
+             frac_bpws=None, has_mtp=False, trace=None):
         script_calls = []
         quant_calls = []
 
@@ -106,8 +120,36 @@ class SelfcalStageTests(unittest.TestCase):
             run_script_fn=fake_run_script,
             quant_one_fn=fake_quant_one,
             check_support_fn=lambda: None,
+            mtp_available_fn=lambda donor: has_mtp,
+            frac_bpws=frac_bpws,
+            trace=trace,
         )
         return script_calls, quant_calls
+
+    def test_supplied_trace_skips_generation_and_feeds_measure_and_convert(self):
+        with tempfile.TemporaryDirectory() as model_dir, tempfile.TemporaryDirectory() as other:
+            supplied = os.path.join(other, "cal_trace.safetensors")
+            with open(supplied, "w") as f:
+                f.write("stub")
+            # A directory holding cal_trace.safetensors resolves to the file
+            script_calls, quant_calls = self._run(model_dir, ["3"], trace=other)
+
+        names = [os.path.basename(c["cmd"][1]) for c in script_calls]
+        self.assertNotIn("sc_trace.py", names)
+        measure = next(c["cmd"] for c in script_calls if "sc_measure" in c["cmd"][1])
+        self.assertEqual(measure[measure.index("-tr") + 1], supplied)
+        forwarded = quant_calls[0]["forwarded"]
+        self.assertEqual(forwarded[forwarded.index("-cd") + 1], supplied)
+
+    def test_resolve_trace_rejects_missing_or_unpacked_trace(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                repo_selfcal.resolve_trace(d)  # no cal_trace.safetensors inside
+            unpacked = os.path.join(d, "cal_trace.json")
+            with open(unpacked, "w") as f:
+                f.write("{}")
+            with self.assertRaises(ValueError):
+                repo_selfcal.resolve_trace(unpacked)
 
     def test_full_pipeline_from_scratch(self):
         with tempfile.TemporaryDirectory() as model_dir:
@@ -145,11 +187,76 @@ class SelfcalStageTests(unittest.TestCase):
         self.assertIn("-cd", fwd)
         self.assertEqual(fwd[:2], ["-d", "0,1"])
 
+    def test_frac_passes_half_step_to_optimizer_up_to_4bpw(self):
+        with tempfile.TemporaryDirectory() as model_dir:
+            calls, quant_calls = self._run(model_dir, ["2.5", "4", "5"],
+                                           frac_bpws={"2.5", "4", "5"})
+            recipes = {q["bpw"]: q["forwarded"][q["forwarded"].index("-rcp") + 1]
+                       for q in quant_calls}
+            self.assertEqual(recipes["2.5"], repo_selfcal._recipe_path(model_dir, "2.5", True))
+            self.assertEqual(recipes["5"], repo_selfcal._recipe_path(model_dir, "5"))
+        optimize = {c["cmd"][c["cmd"].index("-b") + 1]: c["cmd"]
+                    for c in calls if "sc_optimize" in c["cmd"][1]}
+        self.assertEqual(optimize["2.5"][optimize["2.5"].index("-ks") + 1], "0.5")
+        self.assertIn("-ks", optimize["4"])
+        self.assertNotIn("-ks", optimize["5"])  # no half-integer kernels above 4
+
+    def test_frac_does_not_reuse_whole_bit_recipe(self):
+        with tempfile.TemporaryDirectory() as model_dir:
+            paths = repo_selfcal._selfcal_paths(model_dir)
+            os.makedirs(paths["dir"])
+            for key in ("trace_json", "trace_st", "rfn", "attrib", "attrib_done"):
+                with open(paths[key], "w") as f:
+                    f.write("stub")
+            with open(repo_selfcal._recipe_path(model_dir, "3"), "w") as f:
+                f.write("stub")
+            calls, _ = self._run(model_dir, ["3"], frac_bpws={"3"})
+        self.assertEqual(len(calls), 1)
+        self.assertIn("-ks", calls[0]["cmd"])
+
     def test_trace_falls_back_to_unquantized_model(self):
         with tempfile.TemporaryDirectory() as model_dir:
             script_calls, _ = self._run(model_dir, ["3"])
         trace = script_calls[0]
         self.assertIn(os.path.abspath(model_dir), trace["cmd"])
+
+    def test_trace_uses_mtp_only_when_donor_has_it(self):
+        with tempfile.TemporaryDirectory() as model_dir:
+            without, _ = self._run(model_dir, ["3"])
+        with tempfile.TemporaryDirectory() as model_dir:
+            with_mtp, _ = self._run(model_dir, ["3"], has_mtp=True)
+        self.assertNotIn("-mtp", without[0]["cmd"])
+        self.assertIn("-mtp", with_mtp[0]["cmd"])
+        self.assertTrue(all("-mtp" not in c["cmd"] for c in with_mtp[1:]))
+
+    def test_trace_retries_without_mtp_on_oom(self):
+        def oom_with_mtp(cmd):
+            if "-mtp" in cmd:
+                raise repo_selfcal.ScriptFailed(
+                    "exit 1", "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate")
+
+        with tempfile.TemporaryDirectory() as model_dir:
+            calls, _ = self._run(model_dir, ["3"], run_script_fn=oom_with_mtp, has_mtp=True)
+        traces = [c["cmd"] for c in calls if "sc_trace" in c["cmd"][1]]
+        self.assertEqual(len(traces), 2)
+        self.assertIn("-mtp", traces[0])
+        self.assertEqual(traces[1], traces[0][:-1])
+
+    def test_trace_mtp_failure_other_than_oom_propagates(self):
+        def crash(cmd):
+            if "sc_trace" in cmd[1]:
+                raise repo_selfcal.ScriptFailed("exit 1", "KeyError: 'mtp.fc.weight'")
+
+        with tempfile.TemporaryDirectory() as model_dir:
+            with self.assertRaises(repo_selfcal.ScriptFailed):
+                self._run(model_dir, ["3"], run_script_fn=crash, has_mtp=True)
+
+    def test_run_script_failure_carries_output_tail(self):
+        cmd = [sys.executable, "-c", "print('Insufficient VRAM in split'); raise SystemExit(3)"]
+        with self.assertRaises(repo_selfcal.ScriptFailed) as ctx:
+            with patch("sys.stdout"):
+                repo_selfcal._run_script(cmd)
+        self.assertTrue(repo_selfcal._is_oom(ctx.exception))
 
     def test_probe_skipped_without_integer_quants(self):
         with tempfile.TemporaryDirectory() as model_dir:
@@ -255,6 +362,34 @@ class SelfcalCliWiringTests(unittest.TestCase):
         self.assertEqual(kwargs["head_bits"], 5)
         self.assertEqual(kwargs["quant_args"], ["-hb", "5", "-vb", "16"])
 
+    def test_head_bits_accepts_16_and_rejects_out_of_range(self):
+        with patch("ezexl3.repo.run_repo", return_value=0) as mock_run:
+            rc = cli.main(["repo", "-m", "/tmp/model", "-b", "4", "-hb", "16", "-np"])
+        self.assertEqual(rc, 0)
+        kwargs = mock_run.call_args.kwargs
+        self.assertEqual(kwargs["head_bits"], 16)
+        self.assertEqual(kwargs["quant_args"], ["-hb", "16"])
+        for bad in ("0", "9", "12"):
+            with patch("ezexl3.repo.run_repo", return_value=0):
+                with self.assertRaises(SystemExit):
+                    cli.main(["repo", "-m", "/tmp/model", "-b", "4", "-hb", bad, "-np"])
+
+    def test_sc_trace_is_resolved_and_passed(self):
+        with tempfile.TemporaryDirectory() as d:
+            supplied = os.path.join(d, "cal_trace.safetensors")
+            with open(supplied, "w") as f:
+                f.write("stub")
+            with patch("ezexl3.repo.run_repo", return_value=0) as mock_run:
+                cli.main(["repo", "-m", "/tmp/model", "-b", "3", "-sc", "-sct", d, "-np"])
+            self.assertEqual(mock_run.call_args.kwargs["sc_trace"], supplied)
+
+    def test_bad_sc_trace_fails_before_running(self):
+        with patch("ezexl3.repo.run_repo", return_value=0) as mock_run:
+            with self.assertRaises(SystemExit):
+                cli.main(["repo", "-m", "/tmp/model", "-b", "3", "-sc",
+                          "-sct", "/nonexistent/trace", "-np"])
+        mock_run.assert_not_called()
+
     def test_bare_sc_applies_to_all_bpws(self):
         with patch("ezexl3.repo.run_repo", return_value=0) as mock_run:
             cli.main(["repo", "-m", "/tmp/model", "-b", "2,3", "-sc", "-np"])
@@ -266,6 +401,16 @@ class SelfcalCliWiringTests(unittest.TestCase):
                 "repo", "-m", "/tmp/model", "-b", "4.5",
                 "-sc", "4.5", "-opt", "4.5", "-np",
             ])
+
+    def test_bare_frac_limited_to_sc_bpws_up_to_4(self):
+        with patch("ezexl3.repo.run_repo", return_value=0) as mock_run:
+            cli.main(["repo", "-m", "/tmp/model", "-b", "2,2.5,3,6",
+                      "-sc", "2.5,3,6", "-frac", "-np"])
+        self.assertEqual(mock_run.call_args.kwargs["frac_bpws"], {"2.5", "3"})
+
+    def test_frac_without_sc_rejected(self):
+        with self.assertRaises(SystemExit):
+            cli.main(["repo", "-m", "/tmp/model", "-b", "2.5", "-frac", "-np"])
 
     def test_head_bits_out_of_range_rejected(self):
         with self.assertRaises(SystemExit):

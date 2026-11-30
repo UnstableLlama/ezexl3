@@ -23,6 +23,7 @@ def measurement_metadata(argv):
     # argparse otherwise treats -d as a prefix of -dr, and -t as a prefix of -tr.
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("-t", "--top", type=int, default=15)
+    parser.add_argument("-ms", "--max-sys", dest="max_sys", type=float, default=None)   # -m prefix
     parser.add_argument("-o", "--out")
     parser.add_argument("-m", "--model", required=True)
     parser.add_argument("-r", "--rows", type=int, default=10)

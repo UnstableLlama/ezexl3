@@ -45,6 +45,12 @@ def test_n_workers_map_selected_devices_and_merge(tmp_path, monkeypatch, count):
     assert "worker" not in result  # optimizer continues to consume its original schema
 
 
+def test_metadata_parser_keeps_max_sys_apart_from_model():
+    # argparse would otherwise read "-ms" as "-m s" and misreport the model
+    metadata = parallel.measurement_metadata(["-m", "toy", "-ms", "40", "--shaped"])
+    assert metadata["model"] == "toy" and metadata["mode"] == "shaped"
+
+
 @pytest.mark.parametrize("visible,device,expected", [(None, 4, "4"), ("2,5,7", 1, "5"),
                                                      ("GPU-abc,GPU-def", 0, "GPU-abc")])
 def test_logical_gpu_mapping(visible, device, expected):

@@ -7,6 +7,55 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **`--strip-vision` / `--strip-mtp`: text-only quants.** After each
+  conversion, the vision tower and/or MTP head tensors are removed from the
+  output shards and the index. Which tensors belong to each component comes
+  from exllamav3's model classes for the architecture. `--strip-mtp` also
+  zeroes the MTP layer count in `config.json`. `--strip-vision` converts at
+  `-vb 16` so the tower isn't quantized only to be deleted. The config still
+  lists the vision component on most architectures, so enabling vision on a
+  stripped quant fails on missing tensors; text inference is unaffected. In
+  the dashboard, a "Strip" checkbox sits beside Vision Bits and MTP Bits.
+- **`-sct` / `--sc-trace`: reuse an existing `-sc` calibration trace.** Takes
+  the packed `.safetensors` from `sc_trace.py -co`, or a directory holding
+  `cal_trace.safetensors` (another model's `selfcal/`). Trace generation is
+  skipped and `-scd` is ignored; the trace is read in place for both the
+  sensitivity measurement and the conversions. In the dashboard an "SC
+  Existing Trace" field appears under the BPW row once `-sc` is on.
+- **`-frac`: fractional trellis rates for `-sc` quants** — self-calibrated
+  recipes for targets ≤ 4 bpw may use exllamav3 1.5.1's half-integer
+  trellis tensors (1.5 / 2.5 / 3.5 bpw), with whole-bit steps from 4 up so
+  sensitive tensors can still reach 5–8. Passes `sc_optimize -ks 0.5`;
+  fractional recipes are cached as `selfcal/recipe_<bpw>bpw_frac.yaml`, apart
+  from whole-bit ones. The vendored `sc_optimize.py` carries a local patch
+  for this: upstream's `-ks 0.5` steps by 0.5 all the way to 8 and emits
+  4.5 / 5.5 / 6.5 tensors, which convert.py rejects. Requires `-sc` (bare
+  flag = every `-sc` BPW, or list BPWs). In the dashboard the `-frac` toggle
+  appears once `-sc` is on and marks affected BPWs with yellow stripes on
+  the opposite diagonal to `-sc`. Half-integer tensors quantize on a single
+  GPU with the generic kernel, so those conversions take longer.
+- **`-sc` trace samples with MTP drafting when the donor has an MTP head.**
+  If the trace donor's architecture has an MTP component and its checkpoint
+  holds the MTP tensors, `sc_trace` runs with `-mtp` for speculative
+  decoding. If that run fails for lack of VRAM, the trace is rerun without
+  it. The vendored `sc_trace.py` reserves the MTP head's weights and draft
+  cache when it sizes the default `-ambs` state slots.
+- **chat: Single datasets** — the top-bar **Preference** toggle is now
+  **Datasets**, with a new first kind, **Single**, beside DPO and KTO.
+  Single saves plain conversations for SFT: `<dataset>.single.jsonl` rows
+  of `{"messages": [system?, user, assistant]}` (what the fork's SFT
+  trainers read with `--messages-key messages`) plus `node_id` / `source`
+  / `gen_system` / `source_row_id` / `model` / `ts` provenance. Capture
+  works both ways KTO/DPO do: 💾 on any reply records the conversation up
+  to it (click again withdraws; upsert by node id), and the prompt queue
+  runs bulk-style — ✗ / Regenerate / Save all & next per batch, or
+  unattended via `/api/ratings/bulk` with `kind: "single"` (the server
+  batches across prompts and saves each reply as it finishes). System
+  Prompt A stays generation-only: the saved system turn is the main
+  prompt, the generation prompt lands in `gen_system`. Single is the
+  cold-start default kind. `/api/rate` gains a `single` section
+  (`completions` or `remove`); `/api/ratings` snapshots report
+  `single: {nodes, count}`.
 - **`ezexl3 qbench`**: exllamav3's qbench quant-comparison harness (the
   upstream replacement for `compare_q.py`), vendored (`eval/qbench.py` plus
   the `qbench/` package) and driven from the ezexl3 directory layout. A
@@ -47,12 +96,91 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   **High Quality** toggle on the dashboard's MTP form.
 
 ### Fixed
+- **`-sc` sensitivity measurement on several GPUs no longer claims all of
+  system RAM.** Each `sc_measure_parallel` worker sized its pending fan-out
+  states at "half of what is available", read after its own reference pass,
+  so two workers on a 31B model each took ~47 GB on top of ~12 GB of cached
+  states apiece and pushed a 125 GB box deep into swap. The default budget
+  is now half of the available RAM divided by the worker count, after
+  setting aside the other workers' copies of the cached states (they may
+  not be resident yet when a worker reads the figure). An explicit
+  `--max-sys` stays per worker. The parallel launcher also registers `-ms`
+  in its metadata parser so it is not read as `-m s`.
+- **chat: multi-GPU auto split leaves room for LoRA adapters.** exllamav3's
+  `-gs auto` packs the first card down to ~0.5 GB before spilling, but LoRA
+  tensors are copied onto whichever device their target layer landed on
+  *after* the split, so a multi-GB adapter OOMed on GPU 0 while the next
+  card sat empty. The chat engine now passes explicit per-device budgets
+  (free VRAM minus 0.5 GB minus the adapters' fp16 size, read from the
+  safetensors headers) so autosplit spills earlier and the adapter fits.
+  An explicit split from the load panel still wins.
+- **chat: a failed model load unloads.** An exception anywhere in the load
+  (e.g. the LoRA step OOMing after the generator existed) left a half-
+  resident model that `/api/status` reported as loaded with zero adapters.
+  `load()` now tears everything down on any error and the load handler
+  frees VRAM again once the traceback is dropped.
 - `ezexl3 readme` without `-b` crashed with a TypeError instead of
   auto-detecting BPW subdirectories (None was passed to the CSV list
   normalizer). Auto-detection now actually happens, and `qbench` relies on
   the same path.
 
+### Removed
+- **`-pm` is gone from the CLI and the dashboard.** Parallel mode is the
+  default in exllamav3 and its `-pm` is a no-op kept for compatibility.
+  `ezexl3 ... -pm` is now an argparse error; `--quant-args -- -pm` still
+  passes through harmlessly.
+
 ### Changed
+- **`-sc` trace generation sizes `-ambs` to the free VRAM on
+  recurrent/hybrid/SWA models.** `sc_trace.py` samples the trace through
+  the dynamic generator, which clamps its batch to the cache's recurrent
+  state slots (`-ambs`), so exllamav3's default of 1 ran Qwen3-Next /
+  GPT-OSS / Gemma-4-style models one conversation at a time. Upstream
+  recommends `-ambs 32`, but one slot can cost over a GiB (the 50 SWA
+  layers of a Gemma 4 31B: 1.17 GiB each), which does not fit next to a
+  31B model on two 24 GB cards. The vendored script now probes the module
+  tree and the cache it is about to build, before loading, and defaults to
+  as many slots as fit in free VRAM next to the weights and the KV cache
+  (capped at 32, using exllamav3's own storage accounting, with 1.5 GB per
+  device kept back for the autosplit reserve and load-time transients).
+  Dense models keep 1, `-swa_full` models have no slots to size, and an
+  explicit `-ambs` still wins. `sc_measure.py` is unaffected: it runs
+  cacheless forwards and has no `-ambs`.
+- **`-sc` scripts re-vendored from exllamav3 master (v1.5.1).** Upstream
+  merged the layer-streaming measurement (PR #364), so that part of the
+  `sc_measure.py` local patch is gone; what remains local is the
+  `sc_measure_parallel` worker support (module assignment, `--resume-from`,
+  shard inventories, per-worker RAM budget). Picked up with it: sensitivity is
+  now measured per target group rather than per tensor (attention q/k/v, MLP
+  gate/up, GDN qkv/z, and each MoE layer's routed experts are perturbed
+  together and get one bitrate), `sc_optimize.py` ties `q_proj` with
+  `k_proj`/`v_proj` by default and gains `--k_step 0.5` for half-integer
+  trellis rates, and `sc_trace.py` writes one calibration row per
+  conversation from position 0 with a `lengths` tensor instead of slicing a
+  concatenated stream. Needs exllamav3 >= 1.5.1, whose calibration reader
+  honours `lengths`. A measurement JSON from before this change resumes, but
+  its q/k/v and gate/up tensors are re-measured as groups.
+- **Remaining vendored eval scripts re-synced with exllamav3 master.**
+  `model_diff.py` and the qbench streaming engine prepare inputs the way
+  `Model.forward` does and copy module outputs that alias a shared workspace
+  (hyperconnection models); `ppl.py` gains `-t` for pre-tokenized test rows
+  and derives the HF device map from `-gs`; `eval_longctx.py` and
+  `qbench_prompts.py` take their chunk size from `-chunk_size`, and
+  `qbench_prompts.py` adds `--lang zh`. The temporary `dev` pins on
+  `eval_perf.py`, `model_diff.py` and `ppl.py` are back on `master`. The
+  qbench engine keeps its local per-device noise generator patch.
+- **`-sc` sensitivity measurement streams the model once per pass instead of
+  once per experiment.** Layer streaming used to replay the whole suffix
+  (perturbed layer → lm_head) from disk for every tensor × noise level ×
+  draw. It now fans out the way exllamav3's conversion measurement
+  (`measure_model.py`) does: each module is loaded once, every pending
+  perturbed state advances through it, and new experiments spawn from the
+  cached boundary state, so the pending batch grows with each noise site and
+  the last module consumes them all into KL. Pending states live in system
+  RAM; `--max-sys GB` caps them (default: half of what is free) by splitting
+  the target modules into passes, and results commit per pass so an
+  interrupted run resumes from the last completed pass. Resident
+  (full-model) mode is unchanged and both paths produce identical output.
 - **Vendored `convert_mtp.py` re-synced with upstream** (now tracked from
   `master`): picks up the `-hq` argument and the per-layer bpw reporting fix
   (bytes were previously accumulated across modules, inflating the reported

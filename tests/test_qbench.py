@@ -308,18 +308,29 @@ class EvalTraceTests(unittest.TestCase):
             cmd = measure.call_args.args[0]
             self.assertEqual(cmd[cmd.index("-d") + 1], "3")
 
-    def test_five_bpw_donor_matches_selfcal_selection(self):
+    def test_six_bpw_donor_matches_selfcal_selection(self):
         from ezexl3.repo_selfcal import _find_trace_donor
         with tempfile.TemporaryDirectory() as tmp:
-            model = _make_model_dir(tmp, ("3", "5", "8"))
-            for bpw in ("3", "5"):
+            model = _make_model_dir(tmp, ("3", "5", "6", "8"))
+            for bpw in ("3", "5", "6"):
                 Path(model, bpw, "config.json").write_text("{}")
-            # The incomplete 8 bpw directory must not displace the completed 5.
+            # The incomplete 8 bpw directory must not displace the completed 6,
+            # and the completed 5 is below the 6 bpw donor floor.
             with patch("ezexl3.repo_selfcal._run_script", side_effect=_generate_trace) as generate:
                 qbench.ensure_eval_trace(model, 0)
             cmd = generate.call_args.args[0]
             self.assertEqual(cmd[cmd.index("-m") + 1], _find_trace_donor(model))
-            self.assertEqual(cmd[cmd.index("-m") + 1], str(Path(model, "5")))
+            self.assertEqual(cmd[cmd.index("-m") + 1], str(Path(model, "6")))
+
+    def test_five_bpw_quant_is_not_a_donor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = _make_model_dir(tmp, ("3", "5"))
+            for bpw in ("3", "5"):
+                Path(model, bpw, "config.json").write_text("{}")
+            with patch("ezexl3.repo_selfcal._run_script", side_effect=_generate_trace) as generate:
+                qbench.ensure_eval_trace(model, 0)
+            cmd = generate.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("-m") + 1], model)
 
     def test_generates_separate_trace_once_from_high_precision_donor(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -352,6 +363,44 @@ class EvalTraceTests(unittest.TestCase):
                 qbench.ensure_eval_trace(model, 0)
             cmd = generate.call_args.args[0]
             self.assertEqual(cmd[cmd.index("-m") + 1], model)
+
+    def test_oom_retries_once_with_even_split_on_multi_gpu(self):
+        from ezexl3.repo_selfcal import ScriptFailed
+        with tempfile.TemporaryDirectory() as tmp:
+            model = _make_model_dir(tmp)
+            calls = []
+            def oom_then_ok(cmd, **kwargs):
+                calls.append(cmd)
+                if len(calls) == 1:
+                    raise ScriptFailed("exit 2", "torch.OutOfMemoryError: CUDA out of memory")
+                _generate_trace(cmd)
+            with patch("ezexl3.repo_selfcal._run_script", side_effect=oom_then_ok), \
+                 patch("ezexl3.qbench._balanced_split", return_value="14.52,14.52") as split:
+                qbench.ensure_eval_trace(model, 0, [0, 1])
+            split.assert_called_once_with(model, [0, 1])
+            self.assertNotIn("-gs", calls[0])
+            self.assertEqual(calls[1][-2:], ["-gs", "14.52,14.52"])
+
+    def test_oom_on_single_gpu_or_other_failure_is_not_retried(self):
+        from ezexl3.repo_selfcal import ScriptFailed
+        with tempfile.TemporaryDirectory() as tmp:
+            model = _make_model_dir(tmp)
+            for devices, tail in (([0], "CUDA out of memory"), ([0, 1], "KeyError: 'x'")):
+                with patch("ezexl3.repo_selfcal._run_script",
+                           side_effect=ScriptFailed("exit 2", tail)) as run, \
+                     patch("ezexl3.qbench._balanced_split", return_value="1,1"):
+                    with self.assertRaises(ScriptFailed):
+                        qbench.ensure_eval_trace(model, 0, devices)
+                run.assert_called_once()
+
+    def test_balanced_split_caps_at_card_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "model.safetensors").write_bytes(b"\0" * 1024)
+            smi = "0, 24576\n1, 8192\n"
+            with patch("ezexl3.qbench.subprocess.run") as run, \
+                 patch("ezexl3.catbench._safetensors_size_gib", return_value=21.0):
+                run.return_value.stdout = smi
+                self.assertEqual(qbench._balanced_split(tmp, [0, 1]), "14.50,7.00")
 
     def test_reuses_root_eval_trace_and_rejects_invalid_trace(self):
         with tempfile.TemporaryDirectory() as tmp:

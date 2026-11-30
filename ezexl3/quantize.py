@@ -7,6 +7,8 @@ import time
 import urllib.request
 from typing import List, Tuple, Optional
 
+from ezexl3.strip import pop_strip_flags, strip_components
+
 # Defer exllamav3 imports to avoid slow startup
 def _get_exl3_convert():
     from exllamav3.conversion.convert_model import (
@@ -104,6 +106,17 @@ def run_one(
     out_dir = _format_path(out_tmpl, model_dir, bpw)
     w_dir = _format_path(w_tmpl, model_dir, bpw)
 
+    # --strip-vision/--strip-mtp are ezexl3's, not exllamav3's: pull them out
+    # before the convert parser sees them. A tower that's going to be deleted
+    # isn't worth quantizing, so stripped vision converts at -vb 16.
+    forwarded, strip = pop_strip_flags(forwarded)
+    if "vision" in strip:
+        forwarded = list(forwarded)
+        if "-vb" in forwarded:
+            i = forwarded.index("-vb")
+            del forwarded[i:i + 2]
+        forwarded += ["-vb", "16"]
+
     # 1) Always skip if completed output exists
     if os.path.isdir(out_dir) and os.path.isfile(os.path.join(out_dir, "config.json")):
         print("🟦 skipping: output already exists")
@@ -154,6 +167,8 @@ def run_one(
         return False
 
     convert_main(in_args, job_state)
+    if strip:
+        strip_components(out_dir, strip)
     print("🟢 done")
     return True
 

@@ -253,8 +253,8 @@ def build_parser() -> argparse.ArgumentParser:
                                 "Bare flag applies to all BPWs; with args applies to listed BPWs only. "
                                 "Example: -hb8 6,8")
         p_sub.add_argument("-hb", "--head-bits", type=int, default=None,
-                           help="Head (output layer) bitrate for all BPWs, 1-8 (exllamav3 default: 6). "
-                                "Takes precedence over -hb8 paints. Example: -hb 4")
+                           help="Head (output layer) bitrate for all BPWs, 1-8, or 16 to store unquantized "
+                                "(exllamav3 default: 6). Takes precedence over -hb8 paints. Example: -hb 16")
         p_sub.add_argument("-vb", "--vision-bits", type=int, default=None,
                            help="Vision tower bitrate for all BPWs, 1-8, or 16 to store unquantized "
                                 "(default: architecture's default). Requires a recent exllamav3. "
@@ -263,6 +263,13 @@ def build_parser() -> argparse.ArgumentParser:
                            help="MTP (speculative decoding) layer bitrate for all BPWs, 1-8, or 16 "
                                 "to store unquantized (exllamav3 default: 4). Ignored by models "
                                 "without an MTP head. Example: -mb 4")
+        p_sub.add_argument("--strip-vision", action="store_true",
+                           help="Remove the vision tower from each finished quant (text-only). "
+                                "The config still lists the vision component, so enabling vision "
+                                "on the stripped quant fails; text inference is unaffected.")
+        p_sub.add_argument("--strip-mtp", action="store_true",
+                           help="Remove the MTP head from each finished quant and zero its "
+                                "layer count in config.json.")
         p_sub.add_argument("-ngb", "--ngram-bits", type=int, default=None,
                            help="Bits per weight for hashed n-gram embedding tables, 1-8 "
                                 "(PLE models, e.g. Qwen3.8-Flash-Next; exllamav3 default: "
@@ -280,18 +287,27 @@ def build_parser() -> argparse.ArgumentParser:
                                 "with args applies to listed BPWs only. Example: -sc 2.5,3.14")
         p_sub.add_argument("-scd", "--sc-donor", type=str, default=None,
                            help="Model directory the -sc calibration trace is sampled from. "
-                                "Default: the highest completed quant >= 5 bpw under the model "
+                                "Default: the highest completed quant >= 6 bpw under the model "
                                 "dir, else the unquantized model (correct but much slower). "
                                 "Example: -scd /models/Foo/6.0")
+        p_sub.add_argument("-sct", "--sc-trace", type=str, default=None,
+                           help="Existing -sc calibration trace to use instead of generating one: "
+                                "a packed trace (.safetensors, from sc_trace.py -co) or a directory "
+                                "holding cal_trace.safetensors, such as another model's selfcal/. "
+                                "Skips trace generation, so -scd is ignored. "
+                                "Example: -sct /models/Foo/selfcal")
+        p_sub.add_argument("-frac", nargs="*", default=None,
+                           help="Fractional trellis rates for -sc quants: the recipe may use "
+                                "1.5/2.5/3.5 bpw tensors (whole bits from 4 up; sc_optimize -ks 0.5). "
+                                "Only affects -sc BPWs <= 4. Requires exllamav3 >= 1.5.1. "
+                                "Bare flag applies to all -sc BPWs; with args applies to listed BPWs only. "
+                                "Example: -sc -frac")
         p_sub.add_argument("-opt", nargs="*", default=None,
                            help="Use optimized quantization pipeline for fractional BPWs. "
                                 "Compares neighboring integer quants to find optimal mix. "
                                 "Only applies to fractional BPWs. "
                                 "Bare flag applies to all fractional BPWs; with args applies to listed only. "
                                 "Example: -opt 4.5,5.5")
-        p_sub.add_argument("-pm", action="store_true",
-                           help="Parallel modules: speeds up quantization of MoE models. "
-                                "Forwarded to exllamav3 multiConvert as -pm.")
         p_sub.add_argument("--no-cleanup", "-nc", action="store_true", help="Keep w-* working dirs and logs")
         p_sub.add_argument("--no-readme", action="store_true", help="Skip README stage")
         p_sub.add_argument("--no-logs", action="store_true", help="Do not write per-GPU logs")
@@ -349,8 +365,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Use 8-bit head quantization (exllamav3 -hb 8) instead of default 6. "
                         "Bare flag applies to all BPWs; with args applies to listed BPWs only.")
     q.add_argument("-hb", "--head-bits", type=int, default=None,
-                   help="Head (output layer) bitrate for all BPWs, 1-8 (exllamav3 default: 6). "
-                        "Takes precedence over -hb8 paints.")
+                   help="Head (output layer) bitrate for all BPWs, 1-8, or 16 to store unquantized "
+                        "(exllamav3 default: 6). Takes precedence over -hb8 paints.")
     q.add_argument("-vb", "--vision-bits", type=int, default=None,
                    help="Vision tower bitrate for all BPWs, 1-8, or 16 to store unquantized "
                         "(default: architecture's default). Requires a recent exllamav3.")
@@ -358,6 +374,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="MTP (speculative decoding) layer bitrate for all BPWs, 1-8, or 16 to "
                         "store unquantized (exllamav3 default: 4). Ignored by models without "
                         "an MTP head.")
+    q.add_argument("--strip-vision", action="store_true",
+                   help="Remove the vision tower from each finished quant (text-only). "
+                        "The config still lists the vision component, so enabling vision "
+                        "on the stripped quant fails; text inference is unaffected.")
+    q.add_argument("--strip-mtp", action="store_true",
+                   help="Remove the MTP head from each finished quant and zero its "
+                        "layer count in config.json.")
     q.add_argument("-ngb", "--ngram-bits", type=int, default=None,
                    help="Bits per weight for hashed n-gram embedding tables, 1-8 "
                         "(PLE models, e.g. Qwen3.8-Flash-Next; exllamav3 default: "
@@ -372,15 +395,20 @@ def build_parser() -> argparse.ArgumentParser:
                         "Bare flag applies to all BPWs; with args applies to listed BPWs only.")
     q.add_argument("-scd", "--sc-donor", type=str, default=None,
                    help="Model directory the -sc calibration trace is sampled from. "
-                        "Default: the highest completed quant >= 5 bpw under the model dir, "
+                        "Default: the highest completed quant >= 6 bpw under the model dir, "
                         "else the unquantized model (correct but much slower).")
+    q.add_argument("-sct", "--sc-trace", type=str, default=None,
+                   help="Existing -sc calibration trace to use instead of generating one: "
+                        "a packed trace (.safetensors, from sc_trace.py -co) or a directory "
+                        "holding cal_trace.safetensors. Skips trace generation, so -scd is ignored.")
+    q.add_argument("-frac", nargs="*", default=None,
+                   help="Fractional trellis rates for -sc quants (1.5/2.5/3.5 bpw tensors, whole "
+                        "bits from 4 up). Only affects -sc BPWs <= 4; requires exllamav3 >= 1.5.1. "
+                        "Bare flag applies to all -sc BPWs; with args applies to listed BPWs only.")
     q.add_argument("-opt", nargs="*", default=None,
                    help="Use optimized quantization pipeline for fractional BPWs. "
                         "Only applies to fractional BPWs. "
                         "Bare flag applies to all fractional BPWs; with args applies to listed only.")
-    q.add_argument("-pm", action="store_true",
-                   help="Parallel modules: speeds up quantization of MoE models. "
-                        "Forwarded to exllamav3 multiConvert as -pm.")
     q.add_argument("--dry", action="store_true", help="Print what would run, but do not execute.")
     q.add_argument("--continue-on-error", action="store_true", help="Keep going after failures.")
     q.add_argument("--no-logs", action="store_true", help="Do not write per-GPU logs")
@@ -655,11 +683,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     device_ratios_str = ",".join(device_ratios) if device_ratios else None
     layers = _parse_layers(getattr(args, "layers", 2)) if hasattr(args, "layers") else 2
 
-    # -pm (parallel modules / MoE speedup) is forwarded as a real flag
-    # to multiConvert via the existing quant_args passthrough pipeline.
-    if getattr(args, "pm", False) and "-pm" not in pt.quant_args:
-        pt.quant_args = list(pt.quant_args) + ["-pm"]
-
     # Build per-BPW flag sets from -hq, -hb8, -sc, and -opt
     hq_bpws = _parse_per_bpw_flag(getattr(args, "hq", None), args.bpws)
     hb8_bpws = _parse_per_bpw_flag(getattr(args, "hb8", None), args.bpws)
@@ -667,6 +690,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     opt_bpws = _parse_per_bpw_flag(getattr(args, "opt", None), args.bpws)
     # -opt only applies to fractional BPWs; silently drop any integers
     opt_bpws = {b for b in opt_bpws if "." in b}
+
+    from ezexl3 import repo_selfcal
+    # Resolve a supplied trace now so a bad path fails before any quant runs
+    sc_trace = getattr(args, "sc_trace", None)
+    if sc_trace and sc_bpws:
+        try:
+            sc_trace = repo_selfcal.resolve_trace(sc_trace)
+        except ValueError as e:
+            raise SystemExit(str(e))
+    frac_bpws = _parse_per_bpw_flag(getattr(args, "frac", None), args.bpws)
+    if frac_bpws and not sc_bpws:
+        raise SystemExit("-frac only applies to self-calibrated quants; add -sc.")
+    # Half-integer trellis rates only exist below 4 bpw, and only -sc recipes use them
+    frac_bpws = {b for b in frac_bpws if b in sc_bpws and repo_selfcal.frac_applies(b)}
 
     conflict = {b for b in sc_bpws if b in opt_bpws}
     if conflict:
@@ -680,8 +717,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     # via the quant_args passthrough, so every conversion picks them up.
     head_bits = getattr(args, "head_bits", None)
     if head_bits is not None:
-        if not (1 <= head_bits <= 8):
-            raise SystemExit(f"--head-bits must be 1-8, got {head_bits}")
+        if not (1 <= head_bits <= 8 or head_bits == 16):
+            raise SystemExit(f"--head-bits must be 1-8 or 16, got {head_bits}")
         if hb8_bpws:
             print("⚠️  Both -hb and -hb8 given: -hb takes precedence for all BPWs")
         if "-hb" not in pt.quant_args:
@@ -698,6 +735,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             raise SystemExit(f"--mtp-bits must be 1-8 or 16, got {mtp_bits}")
         if "-mb" not in pt.quant_args:
             pt.quant_args = list(pt.quant_args) + ["-mb", str(mtp_bits)]
+    # Strip flags ride the same passthrough; quantize.run_one pulls them out
+    # before exllamav3 sees the args and strips each output after convert.
+    for attr, flag in (("strip_vision", "--strip-vision"), ("strip_mtp", "--strip-mtp")):
+        if getattr(args, attr, False) and flag not in pt.quant_args:
+            pt.quant_args = list(pt.quant_args) + [flag]
     ngram_bits = getattr(args, "ngram_bits", None)
     if ngram_bits is not None:
         if not (1 <= ngram_bits <= 8):
@@ -776,6 +818,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     opt_bpws=opt_bpws,
                     sc_bpws=sc_bpws,
                     sc_donor=getattr(args, "sc_donor", None),
+                    sc_trace=sc_trace,
+                    frac_bpws=frac_bpws,
                     head_bits=head_bits,
                 )
                 if rc != 0:
@@ -864,6 +908,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         head_bits=head_bits,
                         write_logs=not args.no_logs,
                         trace_donor=getattr(args, "sc_donor", None),
+                        trace=sc_trace,
+                        frac_bpws=frac_bpws,
                     )
 
                 if optimized_bpws and not args.dry:

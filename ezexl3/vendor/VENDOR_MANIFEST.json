@@ -16,7 +16,7 @@
     "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/master/eval/ifbench.py"
   },
   "eval_longctx.py": {
-    "sha256": "a261ea43d4fa049331b518837c5fd5784c0df9154cd20ccc8158182ca6e36599",
+    "sha256": "1b2d1a92823c735bd3a9fc773fc7d293ca11a7e5f9b67877d84a9c169f43d8b4",
     "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/master/eval/longctx.py"
   },
   "eval_mmlu.py": {
@@ -25,24 +25,21 @@
   },
   "eval_perf.py": {
     "sha256": "6166b9b50db65cbe7e2dda9faa65f524c2bc42e43260608d1789e9e105106197",
-    "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/dev/eval/perf.py",
-    "note": "dev-for-v1.0.0: temporary dev pin; revert to master after v1.0.0"
+    "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/master/eval/perf.py"
   },
   "model_diff.py": {
-    "sha256": "655e140483f55eadcacaeaa6d2ec65570c61effac58097bbccf65a36e535ff56",
-    "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/dev/eval/model_diff.py",
-    "note": "dev-for-v1.0.0: temporary dev pin; revert to master after v1.0.0"
+    "sha256": "2e7fefbef9b541913c04c33d5aedf6afea1b37f1b0e69a4aa297e9e1e7f976e1",
+    "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/master/eval/model_diff.py"
   },
   "ppl.py": {
-    "sha256": "2d2aab506e96d2c6810fddf9df7cd1dd6e421554c8887ec6722c8eae90c720c4",
-    "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/dev/eval/ppl.py",
-    "note": "dev-for-v1.0.0: temporary dev pin; revert to master after v1.0.0"
+    "sha256": "645fe5f7f90fb001155df6ea07d74bf803baf74672a7237c87dbcbae7b5db3f5",
+    "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/master/eval/ppl.py"
   },
   "sc_trace.py": {
     "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/master/sc_trace.py",
-    "sha256": "2e53d53217611200bf02d704231c4e48639224b29cd5aad41c71e4804cd9182a",
-    "local_sha256": "5866e8bda4b3b58bed5b2681fe1e0c5244f775202d89b51ff536f234cd2ee8f9",
-    "local_patch": "Insert the vendor directory into sys.path so sibling imports work when subprocesses set PYTHONSAFEPATH."
+    "sha256": "3d121a78eeea831d0b6d79236bd2ee026861fb6508f8ea82dbcc736a9e708821",
+    "local_sha256": "1582d7d084611696b1fb637b1e4dcf57cc0c268bd222bde4ea20ac29a3fc3e92",
+    "local_patch": "Insert the vendor directory into sys.path so sibling imports work when subprocesses set PYTHONSAFEPATH. Upstream defaults -ambs to 32 for every model; on recurrent/hybrid/SWA models default it instead to as many recurrent state slots as fit in free VRAM next to the weights and the KV cache, capped at 32 (one slot can exceed a GiB, so 32 does not always fit). The module tree and the cache model_init.init would build are probed before loading, using exllamav3's own storage_size accounting; non-recurrent models keep exllamav3's default of 1 and an explicit -ambs still wins. With -mtp the MTP head's weights and draft cache are reserved before the slots are counted."
   },
   "sc_rfn_probe.py": {
     "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/master/sc_rfn_probe.py",
@@ -50,17 +47,19 @@
   },
   "sc_measure.py": {
     "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/master/sc_measure.py",
-    "sha256": "6d9b79c62b7d1099e6ab1b7fa90aeb04a57f5e0c1b924d796e8842ed9306c513",
-    "local_sha256": "bafec22374aa3eb7cf6d4bcdaa6b1815d356015f05e0b5bd33a3208578f73dcd",
-    "local_patch": "Add automatic VRAM preflight and explicit resident/streaming modes. Estimate weights from checkpoint headers because unloaded norms/convolutions can return None from weights_numel(). Streaming loads one top-level module at a time, keeps boundary/capture states and shaping factors on CPU, restores perturbed weights before unloading, and consumes final logits per row. Auto mode falls back on full-model load OOM; runtime workspace OOMs still propagate. Add deterministic module assignments for N independent GPU workers, canonical-checkpoint resume, and shard completion inventories consumed by ezexl3/sc_measure_parallel.py. Preserve the upstream hash for drift checks."
+    "sha256": "c9946f3d8b48d81b9f5a7cedba04720bea1335adb4a6bbf997ab489d31add2c4",
+    "local_sha256": "cbe480afdd620169247e7d281a931ee69b25c4e307854e84a0a193f4fa9a0963",
+    "local_patch": "Streaming, fan-out, VRAM preflight and target grouping are upstream (PR #364 and its followup). Add deterministic module assignments for N independent GPU workers (--worker-index/--worker-count), canonical-checkpoint resume (--resume-from), and shard completion inventories consumed by ezexl3/sc_measure_parallel.py. Split the default fan-out RAM budget between sc_measure_parallel workers: half of MemAvailable divided by the worker count, after setting aside the other workers' copies of the cached boundary states and logits; an explicit --max-sys stays per worker. Preserve the upstream hash for drift checks."
   },
   "sc_optimize.py": {
     "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/master/sc_optimize.py",
-    "sha256": "9702b68ad7df8dfd9c287f80d811740269a262b831900a356424bc172a5acdfe"
+    "sha256": "86470811770c8dfdf1aed8d46d24ef2455deca7dc2e90fb425163d324cbad709",
+    "local_sha256": "c43c385f63a46c3f23dae2504c9e1a2999b4d4dd4d9fe7413a227a4181c28ec2",
+    "local_patch": "--k_step 0.5 takes half steps only below 4 bpw and whole bits from 4 up (1, 1.5, ..., 3.5, 4, 5, ..., 8), matching allocation.rate_next. Upstream steps 0.5 across the whole range and emits 4.5 / 5.5 / 6.5 tensors, which convert.py's recipe check rejects (half-integer kernels exist only for 1.5 / 2.5 / 3.5). -ks 1 output is unchanged. Drop the patch when upstream fixes it."
   },
   "eval/qbench_prompts.py": {
     "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/master/eval/qbench_prompts.py",
-    "sha256": "74ec3716a8865660f104ee59a23f5b0be231e2a49222c49c2b89e904cb12d499"
+    "sha256": "7c330022695265d4025c9c21b14be0c3beb6b91dde92b5033622c4fb7a53592a"
   },
   "eval/qbench.py": {
     "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/master/eval/qbench.py",
@@ -80,8 +79,8 @@
   },
   "eval/qbench/engines.py": {
     "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/master/eval/qbench/engines.py",
-    "sha256": "2cef5f32ab45685f8a88bcd55a3accaf812234e1696ebc49dc9a51379d0ca2d9",
-    "local_sha256": "e76d394a1098aeb54587c4c2ed38a6c521f5cd0df0623638896c7bbb95ccfddc",
+    "sha256": "955a3434b0c17eed5d07e9ca2d4de51cbe50e70daa27415478815122ec51d343",
+    "local_sha256": "8033a1e3b13ca9e0f62cc2004cb9fda664ebf108050c7a076689464c354a46b6",
     "local_patch": "Exl3Backend.run: key the noise generators by activation device. Upstream pins one generator to the compute device, so the noise-floor pass dies on the very first module ('Expected a cpu device type for generator but found cuda'): prefer_cpu modules (the embedding) are loaded on CPU and emit CPU activations. TransformersBackend._noise_hooks already keys generators by device; this makes the exl3 path match. Drop the patch and clear these two fields when upstream fixes it."
   },
   "eval/qbench/measure.py": {

@@ -11,6 +11,9 @@
 #
 # Every stage writes plain files under <model>/selfcal/ and is skipped when
 # its output already exists, so interrupted runs resume where they left off.
+#
+# The trace samples with the donor's MTP head as a draft model when it has
+# one, and reruns without it if that runs out of VRAM.
 from __future__ import annotations
 
 import os
@@ -26,9 +29,28 @@ _SC_MEASURE_SCRIPT = os.path.join(_VENDOR_DIR, "sc_measure.py")
 _SC_MEASURE_PARALLEL_SCRIPT = os.path.join(os.path.dirname(__file__), "sc_measure_parallel.py")
 _SC_OPTIMIZE_SCRIPT = os.path.join(_VENDOR_DIR, "sc_optimize.py")
 
-# The trace should come from a minimally-distorted model; upstream recommends
-# the unquantized model or a >= 5-6 bpw quant (much faster than bf16).
-_TRACE_DONOR_MIN_BPW = 5.0
+# The trace should come from a minimally-distorted model: the unquantized
+# model or a >= 6 bpw quant (much faster than bf16). Lower quants are never
+# auto-picked as donors.
+_TRACE_DONOR_MIN_BPW = 6.0
+
+# Output markers of a VRAM shortfall: torch's OOM and exllamav3's autosplit
+# refusal. Matched against the tail of a failed script's output.
+_OOM_MARKERS = ("OutOfMemoryError", "CUDA out of memory", "Insufficient VRAM")
+_OUTPUT_TAIL_BYTES = 16384
+
+
+class ScriptFailed(RuntimeError):
+    """A vendored script exited non-zero; output_tail holds its last output."""
+
+    def __init__(self, message: str, output_tail: str = ""):
+        super().__init__(message)
+        self.output_tail = output_tail
+
+
+def _is_oom(err: Exception) -> bool:
+    tail = getattr(err, "output_tail", "")
+    return any(m in tail for m in _OOM_MARKERS)
 
 
 def check_selfcal_support() -> Optional[str]:
@@ -60,8 +82,37 @@ def _selfcal_paths(model_dir: str) -> dict:
     }
 
 
-def _recipe_path(model_dir: str, bpw: str) -> str:
-    return os.path.join(model_dir, "selfcal", f"recipe_{bpw}bpw.yaml")
+def resolve_trace(path: str) -> str:
+    """Path of a user-supplied packed calibration trace (-sct).
+
+    Accepts the .safetensors itself or a directory holding
+    cal_trace.safetensors (e.g. another model's selfcal/).
+    """
+    path = os.path.abspath(os.path.expanduser(path))
+    if os.path.isdir(path):
+        path = os.path.join(path, "cal_trace.safetensors")
+    if not path.endswith(".safetensors") or not os.path.isfile(path):
+        raise ValueError(
+            f"No packed calibration trace at {path}: -sct takes the .safetensors "
+            "written by sc_trace.py -co, or a directory holding cal_trace.safetensors"
+        )
+    return path
+
+
+def _recipe_path(model_dir: str, bpw: str, frac: bool = False) -> str:
+    # Fractional recipes get their own file so a cached whole-bit recipe for
+    # the same BPW is never reused (or clobbered) when -frac is toggled
+    suffix = "_frac" if frac else ""
+    return os.path.join(model_dir, "selfcal", f"recipe_{bpw}bpw{suffix}.yaml")
+
+
+# Half-integer trellis rates (1.5 / 2.5 / 3.5) only exist below 4 bpw, so
+# -frac only changes recipes for targets up to 4
+FRAC_MAX_BPW = 4.0
+
+
+def frac_applies(bpw: str) -> bool:
+    return float(bpw) <= FRAC_MAX_BPW
 
 
 def _existing_quants(model_dir: str) -> List[Tuple[float, str, str]]:
@@ -91,13 +142,24 @@ def _find_trace_donor(model_dir: str, min_bpw: float = _TRACE_DONOR_MIN_BPW) -> 
     return max(candidates, key=lambda t: t[0])[1]
 
 
-def _find_probe_anchor(model_dir: str) -> Optional[Tuple[str, str]]:
-    """Lowest-bitrate completed integer quant, used to anchor the noise model.
-    Upstream validated K=2 anchors as extrapolating across the full K range."""
+# The probe's per-tensor error also sets how much noise sc_measure injects
+# (-rs is a multiple of it). A high-bitrate anchor has so little error that the
+# resulting KLD sits on the fp16 rounding floor and the measurement is noise:
+# a K=6 anchor put half of a 31B at 1 bit, a K=8 anchor flattened a 27B
+# entirely. Upstream anchors on 2bpw; without a probe sc_measure injects at
+# the K=2 amplitude anyway, so skipping the probe beats a fine anchor.
+_PROBE_ANCHOR_MAX_BPW = 3.0
+
+
+def _find_probe_anchor(
+    model_dir: str, max_bpw: float = _PROBE_ANCHOR_MAX_BPW
+) -> Optional[Tuple[str, str]]:
+    """Lowest-bitrate completed integer quant at or below max_bpw, used to
+    anchor the noise model; None when only finer quants exist."""
     candidates = [
         (v, name, path)
         for v, name, path in _existing_quants(model_dir)
-        if float(v).is_integer()
+        if float(v).is_integer() and v <= max_bpw
     ]
     if not candidates:
         return None
@@ -111,7 +173,7 @@ def _run_script(
     log_path: Optional[str] = None,
 ) -> None:
     """Run a vendored pipeline script, echoing output and optionally teeing to
-    a log file. Raises RuntimeError on a non-zero exit."""
+    a log file. Raises ScriptFailed (a RuntimeError) on a non-zero exit."""
     env = os.environ.copy()
     env["PYTHONSAFEPATH"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
@@ -125,6 +187,7 @@ def _run_script(
         log_f.write(f"$ {' '.join(cmd)}\n")
         log_f.flush()
     proc = None
+    tail = ""
     try:
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env
@@ -140,12 +203,13 @@ def _run_script(
             text = chunk.decode("utf-8", errors="replace")
             sys.stdout.write(text)
             sys.stdout.flush()
+            tail = (tail + text)[-_OUTPUT_TAIL_BYTES:]
             if log_f:
                 log_f.write(text)
                 log_f.flush()
         rc = proc.wait()
         if rc != 0:
-            raise RuntimeError(f"Command failed with exit code {rc}: {' '.join(cmd)}")
+            raise ScriptFailed(f"Command failed with exit code {rc}: {' '.join(cmd)}", tail)
     finally:
         if proc is not None and proc.poll() is None:
             # SIGINT first: KeyboardInterrupt unwinds the child's finally
@@ -173,9 +237,12 @@ def run_selfcal_stage(
     head_bits: Optional[int] = None,
     write_logs: bool = True,
     trace_donor: Optional[str] = None,
+    trace: Optional[str] = None,
+    frac_bpws: Optional[set] = None,
     run_script_fn: Callable = _run_script,
     quant_one_fn: Optional[Callable] = None,
     check_support_fn: Callable = check_selfcal_support,
+    mtp_available_fn: Optional[Callable[[str], bool]] = None,
     executable: str = sys.executable,
 ) -> None:
     """Build every -sc painted BPW through the self-calibration pipeline.
@@ -185,6 +252,12 @@ def run_selfcal_stage(
 
     trace_donor overrides the model the calibration trace is sampled from;
     None auto-picks per _find_trace_donor and falls back to the bf16 model.
+
+    trace (-sct) is an existing packed trace used in place of generating one;
+    it is read where it is, not copied into selfcal/.
+
+    frac_bpws (-frac) compile their recipes with half-integer trellis rates
+    (sc_optimize -ks 0.5) when the target is <= 4 bpw.
     """
     if not sc_bpws:
         return
@@ -198,10 +271,13 @@ def run_selfcal_stage(
     if quant_one_fn is None:
         from ezexl3.repo_subprocess import _run_quant_one_isolated
         quant_one_fn = _run_quant_one_isolated
+    if mtp_available_fn is None:
+        from ezexl3.mtp import mtp_available as mtp_available_fn
 
     model_dir = os.path.abspath(model_dir)
     paths = _selfcal_paths(model_dir)
     os.makedirs(paths["dir"], exist_ok=True)
+    trace_st = resolve_trace(trace) if trace else paths["trace_st"]
     logs_dir = os.path.join(model_dir, "logs")
 
     def _log(name: str) -> Optional[str]:
@@ -216,7 +292,9 @@ def run_selfcal_stage(
     print("============================================================")
 
     # --- Stage 1: self-sampled trace ---
-    if os.path.isfile(paths["trace_st"]) and os.path.isfile(paths["trace_json"]):
+    if trace:
+        print(f"🟦 skipping trace: using supplied {trace_st}")
+    elif os.path.isfile(paths["trace_st"]) and os.path.isfile(paths["trace_json"]):
         print(f"🟦 skipping trace: {os.path.basename(paths['trace_st'])} already exists")
     else:
         if trace_donor:
@@ -234,16 +312,26 @@ def run_selfcal_stage(
                 donor = model_dir
                 print("📝 Generating self-sampled trace from the unquantized model "
                       f"(no >= {_TRACE_DONOR_MIN_BPW:g} bpw quant found; this is slower)")
-        run_script_fn(
-            [
-                executable, _SC_TRACE_SCRIPT,
-                "-m", donor,
-                "-o", paths["trace_json"],
-                "-co", paths["trace_st"],
-            ],
-            env_extra=device_env,
-            log_path=_log("selfcal_trace.log"),
-        )
+        trace_cmd = [
+            executable, _SC_TRACE_SCRIPT,
+            "-m", donor,
+            "-o", paths["trace_json"],
+            "-co", paths["trace_st"],
+        ]
+        trace_log = _log("selfcal_trace.log")
+        if mtp_available_fn(donor):
+            print("⚡ Donor has MTP draft tensors: sampling with MTP speculative decoding")
+            try:
+                run_script_fn(trace_cmd + ["-mtp"], env_extra=device_env, log_path=trace_log)
+            except RuntimeError as e:
+                if not _is_oom(e):
+                    raise
+                # The trace writes its outputs only at the end, so nothing
+                # partial is left behind to skip the rerun.
+                print("⚠️  Out of VRAM with the MTP draft head; retrying the trace without it")
+                run_script_fn(trace_cmd, env_extra=device_env, log_path=trace_log)
+        else:
+            run_script_fn(trace_cmd, env_extra=device_env, log_path=trace_log)
 
     # --- Stage 2: rfn probe (optional but recommended) ---
     rfn_path: Optional[str] = paths["rfn"] if os.path.isfile(paths["rfn"]) else None
@@ -252,8 +340,9 @@ def run_selfcal_stage(
     else:
         anchor = _find_probe_anchor(model_dir)
         if anchor is None:
-            print("⚠️  No existing integer quant to anchor the noise model — "
-                  "sc_optimize will fall back to its global anchor")
+            print(f"ℹ️  No integer quant at or below {_PROBE_ANCHOR_MAX_BPW:g} bpw to "
+                  "anchor the noise model; measuring at the default 2 bpw amplitude "
+                  "(a finer anchor injects too little noise to measure)")
         else:
             anchor_name, anchor_dir = anchor
             print(f"🔬 Probing per-tensor quantization error of the {anchor_name} bpw quant")
@@ -281,7 +370,7 @@ def run_selfcal_stage(
             "-d", "0",
             "--shaped",
             "--load-mode", "auto",
-            "-tr", paths["trace_st"],
+            "-tr", trace_st,
             "-rs", "1.0,0.5",
             "-o", paths["attrib"],
         ]
@@ -301,11 +390,12 @@ def run_selfcal_stage(
             print(f"🟦 skipping self-calibrated {bpw} bpw: output already exists")
             continue
 
-        recipe = _recipe_path(model_dir, bpw)
+        frac = bpw in (frac_bpws or ()) and frac_applies(bpw)
+        recipe = _recipe_path(model_dir, bpw, frac)
         if os.path.isfile(recipe):
             print(f"🟦 skipping recipe {bpw} bpw: {os.path.basename(recipe)} already exists")
         else:
-            print(f"⚙️  Compiling bitrate recipe for {bpw} bpw")
+            print(f"⚙️  Compiling {'fractional ' if frac else ''}bitrate recipe for {bpw} bpw")
             cmd = [
                 executable, _SC_OPTIMIZE_SCRIPT,
                 "-m", paths["attrib"],
@@ -313,6 +403,8 @@ def run_selfcal_stage(
                 "-al", "2.0",
                 "-o", recipe,
             ]
+            if frac:
+                cmd += ["-ks", "0.5"]
             if rfn_path:
                 cmd += ["-rr", rfn_path]
             if head_bits is not None:
@@ -322,7 +414,7 @@ def run_selfcal_stage(
         print(f"🚀 Converting self-calibrated {bpw} bpw quant")
         forwarded = list(forwarded_for_bpw(bpw)) + [
             "-rcp", recipe,
-            "-cd", paths["trace_st"],
+            "-cd", trace_st,
         ]
         ok = quant_one_fn(
             model_dir, bpw, forwarded,
