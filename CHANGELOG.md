@@ -23,8 +23,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Without `-sc`, quants are plain uniform-bitrate conversions calibrated on
   the trace (`-cd`), with no probe, measurement or recipe, so they need only
   the VRAM of an ordinary conversion. An explicit `--quant-args -- -cd` wins.
-  In the dashboard an "SC Existing Trace" field appears under the BPW row
-  once `-sc` is on; the trace-only mode is CLI only.
+  In the dashboard this is the "Existing Calibration Trace" field under the
+  BPW row; leave `-sc` off there for the trace-only mode.
 - **`-frac`: fractional trellis rates for `-sc` quants** — self-calibrated
   recipes for targets ≤ 4 bpw may use exllamav3 1.5.1's half-integer
   trellis tensors (1.5 / 2.5 / 3.5 bpw), with whole-bit steps from 4 up so

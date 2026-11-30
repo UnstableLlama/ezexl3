@@ -25,9 +25,11 @@ const COMMANDS = {
       { name: "sc_donor", flag: "-scd", type: "path", label: "SC Trace Generation Model",
         help: "Model the -sc calibration trace is sampled from. Must be 6bpw+, else defaults to slower bf16. Leave empty to auto-pick the highest quant ≥ 6 bpw in the model directory.",
         afterField: "bpws", showWhen: { field: "bpws", globalFlag: "sc" } },
-      { name: "sc_trace", flag: "-sct", type: "path", label: "SC Existing Trace", placeholder: "/path/to/selfcal",
-        help: "Optional: a calibration trace you already have, used instead of generating one. A packed trace (.safetensors) or a directory holding cal_trace.safetensors, e.g. another model's selfcal folder. When set, the trace generation model above is ignored.",
-        afterField: "bpws", showWhen: { field: "bpws", globalFlag: "sc" } },
+      // Always shown: with -sc off it is the whole feature (trace-calibrated
+      // plain quants), with -sc on it replaces trace generation.
+      { name: "sc_trace", flag: "-sct", type: "path", label: "Existing Calibration Trace", placeholder: "/path/to/selfcal",
+        help: "Optional: a calibration trace you already have (.safetensors, or a folder holding cal_trace.safetensors). With -sc off: quants are just calibrated on it, with no probe, measurement or recipe, and normal conversion VRAM. With -sc on: the full self-calibration runs using this trace instead of generating one.",
+        afterField: "bpws" },
       { name: "devices", flag: "-d", type: "csv", default: "0", label: "CUDA Devices", placeholder: "0,1", help: "GPUs used, comma separated (e.g. 0,1)" },
       { name: "device_ratios", flag: "-r", type: "csv", label: "Device Ratios", placeholder: "1,1", help: "VRAM split ratio per device when GPUs are uneven" },
       { name: "head_bits", flag: "-hb", type: "number", default: "6", label: "Head Bits", help: "Output head layer bitrate, 1-8, or 16 for an unquantized head (exllamav3 default: 6)", toggleable: true },
@@ -74,9 +76,11 @@ const COMMANDS = {
       { name: "sc_donor", flag: "-scd", type: "path", label: "SC Trace Generation Model",
         help: "Model the -sc calibration trace is sampled from. Must be 6bpw+, else defaults to slower bf16. Leave empty to auto-pick the highest quant ≥ 6 bpw in the model directory.",
         afterField: "bpws", showWhen: { field: "bpws", globalFlag: "sc" } },
-      { name: "sc_trace", flag: "-sct", type: "path", label: "SC Existing Trace", placeholder: "/path/to/selfcal",
-        help: "Optional: a calibration trace you already have, used instead of generating one. A packed trace (.safetensors) or a directory holding cal_trace.safetensors, e.g. another model's selfcal folder. When set, the trace generation model above is ignored.",
-        afterField: "bpws", showWhen: { field: "bpws", globalFlag: "sc" } },
+      // Always shown: with -sc off it is the whole feature (trace-calibrated
+      // plain quants), with -sc on it replaces trace generation.
+      { name: "sc_trace", flag: "-sct", type: "path", label: "Existing Calibration Trace", placeholder: "/path/to/selfcal",
+        help: "Optional: a calibration trace you already have (.safetensors, or a folder holding cal_trace.safetensors). With -sc off: quants are just calibrated on it, with no probe, measurement or recipe, and normal conversion VRAM. With -sc on: the full self-calibration runs using this trace instead of generating one.",
+        afterField: "bpws" },
       { name: "devices", flag: "-d", type: "csv", default: "0", label: "CUDA Devices", placeholder: "0,1", help: "GPUs used, comma separated (e.g. 0,1)" },
       { name: "device_ratios", flag: "-r", type: "csv", label: "Device Ratios", placeholder: "1,1", help: "VRAM split ratio per device when GPUs are uneven" },
       { name: "head_bits", flag: "-hb", type: "number", default: "6", label: "Head Bits", help: "Output head layer bitrate, 1-8, or 16 for an unquantized head (exllamav3 default: 6)", toggleable: true },
