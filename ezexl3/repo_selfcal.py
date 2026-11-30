@@ -412,7 +412,13 @@ def run_selfcal_stage(
             run_script_fn(cmd, log_path=_log("selfcal_optimize.log"))
 
         print(f"🚀 Converting self-calibrated {bpw} bpw quant")
-        forwarded = list(forwarded_for_bpw(bpw)) + [
+        forwarded = list(forwarded_for_bpw(bpw))
+        # -sct already put the trace in the forwarded args; don't repeat it
+        for i in range(len(forwarded) - 1):
+            if forwarded[i:i + 2] == ["-cd", trace_st]:
+                del forwarded[i:i + 2]
+                break
+        forwarded += [
             "-rcp", recipe,
             "-cd", trace_st,
         ]

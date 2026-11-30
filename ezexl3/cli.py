@@ -291,10 +291,11 @@ def build_parser() -> argparse.ArgumentParser:
                                 "dir, else the unquantized model (correct but much slower). "
                                 "Example: -scd /models/Foo/6.0")
         p_sub.add_argument("-sct", "--sc-trace", type=str, default=None,
-                           help="Existing -sc calibration trace to use instead of generating one: "
-                                "a packed trace (.safetensors, from sc_trace.py -co) or a directory "
-                                "holding cal_trace.safetensors, such as another model's selfcal/. "
-                                "Skips trace generation, so -scd is ignored. "
+                           help="Existing calibration trace: a packed trace (.safetensors, from "
+                                "sc_trace.py -co) or a directory holding cal_trace.safetensors, such "
+                                "as another model's selfcal/. Without -sc, quants are calibrated on "
+                                "it (convert -cd) with no measurement or recipe. With -sc, it replaces "
+                                "trace generation, so -scd is ignored. "
                                 "Example: -sct /models/Foo/selfcal")
         p_sub.add_argument("-frac", nargs="*", default=None,
                            help="Fractional trellis rates for -sc quants: the recipe may use "
@@ -398,9 +399,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "Default: the highest completed quant >= 6 bpw under the model dir, "
                         "else the unquantized model (correct but much slower).")
     q.add_argument("-sct", "--sc-trace", type=str, default=None,
-                   help="Existing -sc calibration trace to use instead of generating one: "
-                        "a packed trace (.safetensors, from sc_trace.py -co) or a directory "
-                        "holding cal_trace.safetensors. Skips trace generation, so -scd is ignored.")
+                   help="Existing calibration trace: a packed trace (.safetensors, from "
+                        "sc_trace.py -co) or a directory holding cal_trace.safetensors. Without "
+                        "-sc, quants are calibrated on it (convert -cd) with no measurement or "
+                        "recipe. With -sc, it replaces trace generation, so -scd is ignored.")
     q.add_argument("-frac", nargs="*", default=None,
                    help="Fractional trellis rates for -sc quants (1.5/2.5/3.5 bpw tensors, whole "
                         "bits from 4 up). Only affects -sc BPWs <= 4; requires exllamav3 >= 1.5.1. "
@@ -694,11 +696,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     from ezexl3 import repo_selfcal
     # Resolve a supplied trace now so a bad path fails before any quant runs
     sc_trace = getattr(args, "sc_trace", None)
-    if sc_trace and sc_bpws:
+    if sc_trace:
         try:
             sc_trace = repo_selfcal.resolve_trace(sc_trace)
         except ValueError as e:
             raise SystemExit(str(e))
+        # BPWs outside -sc convert at a uniform bitrate calibrated on the
+        # trace: no probe, measurement or recipe. An explicit -cd wins.
+        if "-cd" not in pt.quant_args and "--cal_data" not in pt.quant_args:
+            pt.quant_args = list(pt.quant_args) + ["-cd", sc_trace]
     frac_bpws = _parse_per_bpw_flag(getattr(args, "frac", None), args.bpws)
     if frac_bpws and not sc_bpws:
         raise SystemExit("-frac only applies to self-calibrated quants; add -sc.")

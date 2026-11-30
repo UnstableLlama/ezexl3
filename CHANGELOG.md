@@ -16,12 +16,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lists the vision component on most architectures, so enabling vision on a
   stripped quant fails on missing tensors; text inference is unaffected. In
   the dashboard, a "Strip" checkbox sits beside Vision Bits and MTP Bits.
-- **`-sct` / `--sc-trace`: reuse an existing `-sc` calibration trace.** Takes
-  the packed `.safetensors` from `sc_trace.py -co`, or a directory holding
-  `cal_trace.safetensors` (another model's `selfcal/`). Trace generation is
-  skipped and `-scd` is ignored; the trace is read in place for both the
-  sensitivity measurement and the conversions. In the dashboard an "SC
-  Existing Trace" field appears under the BPW row once `-sc` is on.
+- **`-sct` / `--sc-trace`: use an existing calibration trace.** Takes the
+  packed `.safetensors` from `sc_trace.py -co`, or a directory holding
+  `cal_trace.safetensors` (another model's `selfcal/`); the trace is read in
+  place. With `-sc`, trace generation is skipped and `-scd` is ignored.
+  Without `-sc`, quants are plain uniform-bitrate conversions calibrated on
+  the trace (`-cd`), with no probe, measurement or recipe, so they need only
+  the VRAM of an ordinary conversion. An explicit `--quant-args -- -cd` wins.
+  In the dashboard an "SC Existing Trace" field appears under the BPW row
+  once `-sc` is on; the trace-only mode is CLI only.
 - **`-frac`: fractional trellis rates for `-sc` quants** — self-calibrated
   recipes for targets ≤ 4 bpw may use exllamav3 1.5.1's half-integer
   trellis tensors (1.5 / 2.5 / 3.5 bpw), with whole-bit steps from 4 up so

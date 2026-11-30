@@ -141,6 +141,22 @@ class SelfcalStageTests(unittest.TestCase):
         forwarded = quant_calls[0]["forwarded"]
         self.assertEqual(forwarded[forwarded.index("-cd") + 1], supplied)
 
+    def test_trace_already_in_forwarded_args_is_not_repeated(self):
+        with tempfile.TemporaryDirectory() as model_dir, tempfile.TemporaryDirectory() as other:
+            supplied = os.path.join(other, "cal_trace.safetensors")
+            with open(supplied, "w") as f:
+                f.write("stub")
+            quant_calls = []
+            repo_selfcal.run_selfcal_stage(
+                model_dir=model_dir, sc_bpws=["3"], devices=[0],
+                forwarded_for_bpw=lambda b: ["-cd", supplied, "-d", "0"],
+                write_logs=False, trace=supplied,
+                run_script_fn=lambda cmd, env_extra=None, log_path=None: None,
+                quant_one_fn=lambda m, b, fwd, out_tmpl, w_tmpl: quant_calls.append(fwd) or True,
+                check_support_fn=lambda: None, mtp_available_fn=lambda donor: False,
+            )
+        self.assertEqual(quant_calls[0].count("-cd"), 1)
+
     def test_resolve_trace_rejects_missing_or_unpacked_trace(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(ValueError):
@@ -382,6 +398,27 @@ class SelfcalCliWiringTests(unittest.TestCase):
             with patch("ezexl3.repo.run_repo", return_value=0) as mock_run:
                 cli.main(["repo", "-m", "/tmp/model", "-b", "3", "-sc", "-sct", d, "-np"])
             self.assertEqual(mock_run.call_args.kwargs["sc_trace"], supplied)
+
+    def test_sc_trace_without_sc_calibrates_plain_quants_on_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            supplied = os.path.join(d, "cal_trace.safetensors")
+            with open(supplied, "w") as f:
+                f.write("stub")
+            with patch("ezexl3.repo.run_repo", return_value=0) as mock_run:
+                cli.main(["repo", "-m", "/tmp/model", "-b", "3,4", "-sct", supplied, "-np"])
+            kwargs = mock_run.call_args.kwargs
+            self.assertEqual(kwargs["sc_bpws"], set())
+            self.assertEqual(kwargs["quant_args"], ["-cd", supplied])
+
+    def test_explicit_cal_data_wins_over_sc_trace(self):
+        with tempfile.TemporaryDirectory() as d:
+            supplied = os.path.join(d, "cal_trace.safetensors")
+            with open(supplied, "w") as f:
+                f.write("stub")
+            with patch("ezexl3.repo.run_repo", return_value=0) as mock_run:
+                cli.main(["repo", "-m", "/tmp/model", "-b", "3", "-sct", supplied, "-np",
+                          "--quant-args", "--", "-cd", "/other.safetensors"])
+            self.assertEqual(mock_run.call_args.kwargs["quant_args"], ["-cd", "/other.safetensors"])
 
     def test_bad_sc_trace_fails_before_running(self):
         with patch("ezexl3.repo.run_repo", return_value=0) as mock_run:

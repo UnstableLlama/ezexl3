@@ -116,7 +116,10 @@ ezexl3 repo -m /path/to/base_model -b 2,3,4 -sc -scd /path/to/6bpw_quant -d 0,1
 
 Use **SC Trace Generation Model** in the dashboard or `-scd` / `--sc-donor` on the CLI to select your calibration donor explicitly.
 
-If you already have a calibration trace, point **SC Existing Trace** or `-sct` / `--sc-trace` at it and trace generation is skipped. It takes the packed `.safetensors` written by `sc_trace.py -co`, or a directory holding `cal_trace.safetensors`, such as another model's `selfcal/` folder. The trace is read from where it is.
+If you already have a calibration trace, point `-sct` / `--sc-trace` at it (**SC Existing Trace** in the dashboard, shown once `-sc` is on). It takes the packed `.safetensors` written by `sc_trace.py -co`, or a directory holding `cal_trace.safetensors`, such as another model's `selfcal/` folder. The trace is read from where it is.
+
+- With `-sc`, trace generation is skipped and the rest of the pipeline runs as usual.
+- Without `-sc` (CLI only), each quant is a normal uniform-bitrate conversion calibrated on the trace (`convert.py -cd`). Nothing is probed or measured and no recipe is built, so it needs only the VRAM of an ordinary conversion.
 
 Stages save their work under `<model>/selfcal/`. Sensitivity measurement loads the full model when memory permits or streams one module at a time, keeping activation caches and reference logits in system RAM. With multiple GPUs, independent workers share the measurement work and merge their checkpoints. Completed worker results can be reused after changing GPU count.
 
