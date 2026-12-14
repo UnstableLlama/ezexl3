@@ -2,6 +2,8 @@
 
 **Quantize, evaluate, publish, and chat with EXL3 models.**
 
+> Targets [exllamav3](https://github.com/turboderp-org/exllamav3) **v1.7.4**.
+
 ezexl3 brings the exllamav3 workflow into one CLI and a local web dashboard. Build several quantizations, compare them against the base model, generate a model card with charts, and upload to Hugging Face. Open chat to try the results, test LoRA adapters, or build training datasets.
 
 Version 1.0.0 adds self-calibrated quantization, qbench evaluation, speculative decoding, CPU offload controls, and KTO/DPO dataset creation.
@@ -14,7 +16,7 @@ Install ezexl3 into your exllamav3 environment:
 pip install -U ezexl3
 ```
 
-You need Python 3.10+, a working [exllamav3](https://github.com/turboderp-org/exllamav3) installation, and CUDA GPUs suitable for your model. Dependencies include Transformers 5+, seaborn, and PyYAML. Qbench requires a recent exllamav3 build with its measurement APIs; self-calibration needs 1.4.3+, and PLE n-gram controls need 1.4.5+. Model-specific chat features depend on support in the installed build.
+You need Python 3.10+, a working [exllamav3](https://github.com/turboderp-org/exllamav3) installation (tested against **1.7.4**), and CUDA GPUs suitable for your model. Dependencies include Transformers 5+, seaborn, and PyYAML. Qbench requires a recent exllamav3 build with its measurement APIs; self-calibration needs 1.4.3+, PLE n-gram controls need 1.4.5+, and fractional trellis (`-frac`) / YAQA (`-yaqa`, `-scp`) need 1.5.1+. Model-specific chat features depend on support in the installed build.
 
 For an editable checkout, including local template customization:
 
@@ -81,7 +83,7 @@ ezexl3 quantize -m /path/to/base_model -b 2,2.5,3,4,5,6 -d 0,1
 ezexl3 repo -m /path/to/base_model -b 4.07 -sc -scd /path/to/6bpw_quant -d 0
 ```
 
-The dashboard's BPW controls expose `-hq` for selected targets, plus a global `-sc` toggle, which applies self-calibration to every requested BPW in the form. The CLI supports selecting individual BPWs for `-hq` and `-sc`, or using either flag bare to apply it to all targets.
+The dashboard's BPW controls expose `-hq` for selected targets, plus global `-sc`, `-frac`, `-yaqa`, and `-scp` toggles. Clicking `-scp` enables `-sc`, `-frac`, and `-yaqa` together (and toggling all three individually activates `-scp` as well). The CLI supports selecting individual BPWs for `-hq`, `-sc`, `-frac`, `-yaqa`, and `-scp`, or using any flag bare to apply it to all eligible targets.
 
 | Option | Control |
 | --- | --- |
@@ -112,7 +114,16 @@ ezexl3 repo -m /path/to/base_model -b 2.5,3.14,4 -sc 2.5,3.14 -scd /path/to/6bpw
 
 # Self-calibrate every target using an explicit calibration donor
 ezexl3 repo -m /path/to/base_model -b 2,3,4 -sc -scd /path/to/6bpw_quant -d 0,1
+
+# Self-Calibrated Plus (-sc + -frac + -yaqa): fractional trellis (<= 4 bpw) + YAQA two-sided LDLQ
+ezexl3 repo -m /path/to/base_model -b 2,3,4,5,6 -scp -scd /path/to/6bpw_quant -d 0,1
 ```
+
+#### Fractional trellis (`-frac`), YAQA (`-yaqa`), and SCP (`-scp`)
+
+- **`-frac`**: Enables half-integer trellis rates (`1.5`, `2.5`, `3.5` bpw tensors; whole bits from 4 up) in `-sc` recipes (`sc_optimize -ks 0.5`). Only affects `-sc` targets at or below 4 BPW.
+- **`-yaqa`**: Collects Kronecker-factored output-side Hessians on the unquantized model (`util/yaqa_hessians.py --tf32`) and passes `-hess` to `convert.py` for two-sided LDLQ while keeping `--out_scales auto`. Hessians are cached under `<model>/selfcal/yaqa_hessians/` and reused across BPWs. Requires a calibration trace from `-sc` (or `-scp`) or `-sct`. Covers `nn.Linear` layers (dense models; fused MoE expert tensors are skipped).
+- **`-scp`**: Shorthand for **Self-Calibrated Plus** (`-sc` + `-frac` + `-yaqa`), matching the fractional-K + YAQA self-calibrated recipe.
 
 Use **SC Trace Generation Model** in the dashboard or `-scd` / `--sc-donor` on the CLI to select your calibration donor explicitly.
 

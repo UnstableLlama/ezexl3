@@ -28,6 +28,7 @@ _SC_RFN_PROBE_SCRIPT = os.path.join(_VENDOR_DIR, "sc_rfn_probe.py")
 _SC_MEASURE_SCRIPT = os.path.join(_VENDOR_DIR, "sc_measure.py")
 _SC_MEASURE_PARALLEL_SCRIPT = os.path.join(os.path.dirname(__file__), "sc_measure_parallel.py")
 _SC_OPTIMIZE_SCRIPT = os.path.join(_VENDOR_DIR, "sc_optimize.py")
+_YAQA_HESSIANS_SCRIPT = os.path.join(_VENDOR_DIR, "yaqa_hessians.py")
 
 # The trace should come from a minimally-distorted model: the unquantized
 # model or a >= 6 bpw quant (much faster than bf16). Lower quants are never
@@ -70,6 +71,22 @@ def check_selfcal_support() -> Optional[str]:
     return None
 
 
+def check_yaqa_support() -> Optional[str]:
+    """Return an error message when the installed exllamav3 cannot convert
+    with precomputed YAQA Hessians (-hess); None when OK."""
+    try:
+        from exllamav3.conversion.convert_model import parser as convert_parser
+    except Exception as e:  # pragma: no cover - import environment specific
+        return f"exllamav3 is not importable: {e}"
+    opts = {s for a in convert_parser._actions for s in a.option_strings}
+    if "-hess" not in opts:
+        return (
+            "The installed exllamav3 does not support YAQA Hessians (-hess). "
+            "YAQA quants (-yaqa / -scp) need exllamav3 >= 1.5.1 or the dev branch."
+        )
+    return None
+
+
 def _selfcal_paths(model_dir: str) -> dict:
     sc_dir = os.path.join(model_dir, "selfcal")
     return {
@@ -79,6 +96,8 @@ def _selfcal_paths(model_dir: str) -> dict:
         "rfn": os.path.join(sc_dir, "rfn_probe.json"),
         "attrib": os.path.join(sc_dir, "noise_attrib.json"),
         "attrib_done": os.path.join(sc_dir, "noise_attrib.done"),
+        "yaqa_dir": os.path.join(sc_dir, "yaqa_hessians"),
+        "yaqa_done": os.path.join(sc_dir, "yaqa_hessians.done"),
     }
 
 
@@ -229,6 +248,57 @@ def _run_script(
             log_f.close()
 
 
+def ensure_yaqa_hessians(
+    model_dir: str,
+    trace_st: str,
+    devices: List[int],
+    write_logs: bool = True,
+    run_script_fn: Callable = _run_script,
+    check_support_fn: Callable = check_yaqa_support,
+    executable: str = sys.executable,
+) -> str:
+    """Collect YAQA output-side Hessians (util/yaqa_hessians.py) into
+    <model>/selfcal/yaqa_hessians/ if not already complete, and return the dir.
+
+    Uses upstream's default two-pass ``-s out`` mode with ``--tf32`` so
+    convert.py runs two-sided LDLQ on ``hout`` while keeping its online
+    quantized-stream ``hin`` calibration and default ``--out_scales auto``.
+    """
+    if not devices:
+        raise ValueError("No CUDA devices available for YAQA Hessian collection")
+
+    err = check_support_fn()
+    if err:
+        raise RuntimeError(err)
+
+    model_dir = os.path.abspath(model_dir)
+    paths = _selfcal_paths(model_dir)
+    os.makedirs(paths["dir"], exist_ok=True)
+
+    if os.path.isfile(paths["yaqa_done"]):
+        print(f"🟦 skipping YAQA Hessians: {os.path.basename(paths['yaqa_dir'])} already complete")
+        return paths["yaqa_dir"]
+
+    logs_dir = os.path.join(model_dir, "logs")
+    log_path = os.path.join(logs_dir, "selfcal_yaqa.log") if write_logs else None
+    device_env = {"CUDA_VISIBLE_DEVICES": ",".join(str(d) for d in devices)}
+    local_devices = ",".join(str(i) for i in range(len(devices)))
+
+    print("🧮 Collecting YAQA output-side Hessians (two-sided LDLQ)")
+    cmd = [
+        executable, _YAQA_HESSIANS_SCRIPT,
+        "-m", model_dir,
+        "-c", trace_st,
+        "-o", paths["yaqa_dir"],
+        "-d", local_devices,
+        "--tf32",
+    ]
+    run_script_fn(cmd, env_extra=device_env, log_path=log_path)
+    with open(paths["yaqa_done"], "w") as f:
+        f.write("ok\n")
+    return paths["yaqa_dir"]
+
+
 def run_selfcal_stage(
     model_dir: str,
     sc_bpws: List[str],
@@ -239,9 +309,11 @@ def run_selfcal_stage(
     trace_donor: Optional[str] = None,
     trace: Optional[str] = None,
     frac_bpws: Optional[set] = None,
+    yaqa_bpws: Optional[set] = None,
     run_script_fn: Callable = _run_script,
     quant_one_fn: Optional[Callable] = None,
     check_support_fn: Callable = check_selfcal_support,
+    check_yaqa_support_fn: Callable = check_yaqa_support,
     mtp_available_fn: Optional[Callable[[str], bool]] = None,
     executable: str = sys.executable,
 ) -> None:
@@ -258,6 +330,9 @@ def run_selfcal_stage(
 
     frac_bpws (-frac) compile their recipes with half-integer trellis rates
     (sc_optimize -ks 0.5) when the target is <= 4 bpw.
+
+    yaqa_bpws (-yaqa) collect output-side Hessians via yaqa_hessians.py and
+    pass -hess <dir> to convert (two-sided LDLQ, keeping --out_scales auto).
     """
     if not sc_bpws:
         return
@@ -267,6 +342,21 @@ def run_selfcal_stage(
     err = check_support_fn()
     if err:
         raise RuntimeError(err)
+
+    from ezexl3.repo_plan import _normalize_bpw_str
+    norm_yaqa = {_normalize_bpw_str(b) for b in (yaqa_bpws or ())}
+    need_yaqa = any(
+        _normalize_bpw_str(b) in norm_yaqa
+        and not (
+            os.path.isdir(os.path.join(os.path.abspath(model_dir), b))
+            and os.path.isfile(os.path.join(os.path.abspath(model_dir), b, "config.json"))
+        )
+        for b in sc_bpws
+    )
+    if need_yaqa:
+        yerr = check_yaqa_support_fn()
+        if yerr:
+            raise RuntimeError(yerr)
 
     if quant_one_fn is None:
         from ezexl3.repo_subprocess import _run_quant_one_isolated
@@ -383,6 +473,19 @@ def run_selfcal_stage(
         with open(paths["attrib_done"], "w") as f:
             f.write("ok\n")
 
+    # --- Stage 3.5: YAQA output-side Hessians (when any pending BPW uses -yaqa) ---
+    yaqa_dir: Optional[str] = None
+    if need_yaqa:
+        yaqa_dir = ensure_yaqa_hessians(
+            model_dir=model_dir,
+            trace_st=trace_st,
+            devices=devices,
+            write_logs=write_logs,
+            run_script_fn=run_script_fn,
+            check_support_fn=check_yaqa_support_fn,
+            executable=executable,
+        )
+
     # --- Stage 4+5: per-BPW recipe + conversion ---
     for bpw in sc_bpws:
         out_dir = os.path.join(model_dir, bpw)
@@ -411,7 +514,8 @@ def run_selfcal_stage(
                 cmd += ["-hb", str(head_bits)]
             run_script_fn(cmd, log_path=_log("selfcal_optimize.log"))
 
-        print(f"🚀 Converting self-calibrated {bpw} bpw quant")
+        use_yaqa = yaqa_dir is not None and _normalize_bpw_str(bpw) in norm_yaqa
+        print(f"🚀 Converting self-calibrated{' + YAQA' if use_yaqa else ''} {bpw} bpw quant")
         forwarded = list(forwarded_for_bpw(bpw))
         # -sct already put the trace in the forwarded args; don't repeat it
         for i in range(len(forwarded) - 1):
@@ -422,6 +526,8 @@ def run_selfcal_stage(
             "-rcp", recipe,
             "-cd", trace_st,
         ]
+        if use_yaqa and "-hess" not in forwarded and "--hessians" not in forwarded:
+            forwarded += ["-hess", yaqa_dir]
         ok = quant_one_fn(
             model_dir, bpw, forwarded,
             out_tmpl="{model}/{bpw}",

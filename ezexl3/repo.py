@@ -328,8 +328,10 @@ def _build_quant_forwarded_for_bpw(
     bpw: str,
     hq_bpws: Optional[set] = None,
     hb8_bpws: Optional[set] = None,
+    yaqa_bpws: Optional[set] = None,
+    yaqa_hessians_dir: Optional[str] = None,
 ) -> List[str]:
-    """Build per-BPW forwarded args, injecting -hq and/or -hb 8 as needed."""
+    """Build per-BPW forwarded args, injecting -hq, -hb 8, and/or -hess as needed."""
     forwarded = _build_quant_forwarded(quant_args, devices, device_ratios)
     # Normalize both sides through the same canonical form so that "4.0",
     # "4", and "4.00" all match. Without this, hq_bpws built from raw
@@ -337,10 +339,19 @@ def _build_quant_forwarded_for_bpw(
     bpw_key = _normalize_bpw_str(bpw)
     norm_hq = {_normalize_bpw_str(b) for b in (hq_bpws or set())}
     norm_hb8 = {_normalize_bpw_str(b) for b in (hb8_bpws or set())}
+    norm_yaqa = {_normalize_bpw_str(b) for b in (yaqa_bpws or set())}
     if norm_hq and bpw_key in norm_hq and "-hq" not in forwarded:
         forwarded.append("-hq")
     if norm_hb8 and bpw_key in norm_hb8 and "-hb" not in forwarded:
         forwarded += ["-hb", "8"]
+    if (
+        yaqa_hessians_dir
+        and norm_yaqa
+        and bpw_key in norm_yaqa
+        and "-hess" not in forwarded
+        and "--hessians" not in forwarded
+    ):
+        forwarded += ["-hess", yaqa_hessians_dir]
     return forwarded
 
 
@@ -357,6 +368,8 @@ def run_quant_stage(
     optimized_measure_layers: int = 2,
     hq_bpws: Optional[set] = None,
     hb8_bpws: Optional[set] = None,
+    yaqa_bpws: Optional[set] = None,
+    yaqa_hessians_dir: Optional[str] = None,
 ) -> int:
     if optimized_measure_layers not in (1, 2, 3):
         raise ValueError("optimized_measure_layers must be one of: 1, 2, 3")
@@ -365,12 +378,13 @@ def run_quant_stage(
     bpws = [str(b) for b in bpws]
     devices = list(devices)
 
-    has_per_bpw_flags = bool(hq_bpws or hb8_bpws)
+    has_per_bpw_flags = bool(hq_bpws or hb8_bpws or (yaqa_bpws and yaqa_hessians_dir))
     if has_per_bpw_flags:
         # Per-BPW flags require individual invocations
         for bpw in bpws:
             forwarded = _build_quant_forwarded_for_bpw(
                 quant_args, devices, device_ratios, bpw, hq_bpws, hb8_bpws,
+                yaqa_bpws=yaqa_bpws, yaqa_hessians_dir=yaqa_hessians_dir,
             )
             ok = quant_run_one(
                 model_dir, bpw, forwarded,
@@ -510,6 +524,7 @@ def run_repo(
     sc_donor: Optional[str] = None,
     sc_trace: Optional[str] = None,
     frac_bpws: Optional[set] = None,
+    yaqa_bpws: Optional[set] = None,
     head_bits: Optional[int] = None,
 ) -> int:
     bpw_plan = _plan_repo_bpws(bpws, opt_bpws=opt_bpws, sc_bpws=sc_bpws)
@@ -518,13 +533,30 @@ def run_repo(
     selfcal_bpws = bpw_plan["requested_selfcal"]
     measure_bpws = bpw_plan["measure_queue"]
 
-    # Fail fast on an exllamav3 that can't do recipe conversion, before any
-    # GPU time is spent on the plain quants.
+    # Fail fast on an exllamav3 that can't do recipe or YAQA conversion, before
+    # any GPU time is spent on the plain quants.
     if selfcal_bpws:
         support_err = repo_selfcal.check_selfcal_support()
         if support_err:
             print(f"🔴 {support_err}")
             return 1
+    if yaqa_bpws:
+        yaqa_err = repo_selfcal.check_yaqa_support()
+        if yaqa_err:
+            print(f"🔴 {yaqa_err}")
+            return 1
+
+    # Plain quants with -yaqa (requires -sct): collect Hessians up front so
+    # both Stage 1 (plain) and Stage 1.5 (-sc) can reuse the cached directory.
+    norm_yaqa = {_normalize_bpw_str(b) for b in (yaqa_bpws or set())}
+    plain_yaqa_hessians_dir: Optional[str] = None
+    if do_quant and sc_trace and norm_yaqa and any(_normalize_bpw_str(b) in norm_yaqa for b in quant_bpws):
+        plain_yaqa_hessians_dir = repo_selfcal.ensure_yaqa_hessians(
+            model_dir=os.path.abspath(model_dir),
+            trace_st=sc_trace,
+            devices=devices,
+            write_logs=write_logs,
+        )
 
     def _selfcal_forwarded(bpw: str) -> List[str]:
         return _build_quant_forwarded_for_bpw(
@@ -577,6 +609,7 @@ def run_repo(
 
             forwarded = _build_quant_forwarded_for_bpw(
                 quant_args, devices, device_ratios, str(bpw), hq_bpws, hb8_bpws,
+                yaqa_bpws=yaqa_bpws, yaqa_hessians_dir=plain_yaqa_hessians_dir,
             )
             # Run quantize in a spawned subprocess so its CUDA context and
             # exllamav3 caches are fully released before KL/PPL verify launches.
@@ -627,6 +660,7 @@ def run_repo(
                 trace_donor=sc_donor,
                 trace=sc_trace,
                 frac_bpws=frac_bpws,
+                yaqa_bpws=yaqa_bpws,
             )
             # Verify each self-calibrated BPW
             for sc_bpw in selfcal_bpws:
@@ -729,6 +763,8 @@ def run_repo(
                 quant_args=quant_args,
                 hq_bpws=hq_bpws,
                 hb8_bpws=hb8_bpws,
+                yaqa_bpws=yaqa_bpws,
+                yaqa_hessians_dir=plain_yaqa_hessians_dir,
             )
             if rc != 0:
                 return rc
@@ -745,6 +781,7 @@ def run_repo(
                 trace_donor=sc_donor,
                 trace=sc_trace,
                 frac_bpws=frac_bpws,
+                yaqa_bpws=yaqa_bpws,
             )
 
         # Stage 2: optimized optimize

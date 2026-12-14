@@ -411,10 +411,12 @@ function rebuildBpwTokens(fieldName, paintFlags) {
     token.title = "click a color then click me";
 
     // Apply flag colors — painted flags plus any global stripe flags, skipping
-    // globals that don't reach this BPW (-frac stops at 4)
+    // globals that don't reach this BPW (-frac stops at 4) and combo aliases
+    // (-scp) whose member flags already draw their own stripes.
     const tokenStripes = globalStripes.filter(n => {
       const pf = paintFlags.find(p => p.name === n);
-      return !(pf && pf.maxBpw && parseFloat(bpw) > pf.maxBpw);
+      if (!pf || pf.comboOf) return false;
+      return !(pf.maxBpw && parseFloat(bpw) > pf.maxBpw);
     });
     const flags = new Set([...(bpwFlagState[fieldName][bpw] || []), ...tokenStripes]);
     applyTokenColor(token, flags, paintFlags);
@@ -463,21 +465,38 @@ function rebuildBpwTokens(fieldName, paintFlags) {
         e.preventDefault();
         if (!bpwGlobalState[fieldName]) bpwGlobalState[fieldName] = new Set();
         const set = bpwGlobalState[fieldName];
+        const hadSc = set.has("sc");
         const turningOn = !set.has(pf.name);
-        if (turningOn) set.add(pf.name);
-        else {
+        if (pf.comboOf) {
+          // Combo toggle (e.g. -scp): toggles itself and all member flags together
+          if (turningOn) {
+            set.add(pf.name);
+            for (const m of pf.comboOf) set.add(m);
+          } else {
+            set.delete(pf.name);
+            for (const m of pf.comboOf) set.delete(m);
+          }
+        } else if (turningOn) {
+          set.add(pf.name);
+        } else {
           set.delete(pf.name);
           // Turning -sc off takes its dependents (-frac) with it
           for (const dep of paintFlags) {
             if (dep.showWhenGlobal === pf.name) set.delete(dep.name);
           }
         }
+        // Keep combo toggles (-scp) in sync: active iff all member flags are active
+        for (const combo of paintFlags) {
+          if (!combo.comboOf) continue;
+          if (combo.comboOf.every(m => set.has(m))) set.add(combo.name);
+          else set.delete(combo.name);
+        }
         // Rebuild so the token stripes + button active state stay in sync
         rebuildBpwTokens(fieldName, paintFlags);
         // -sc needs a low-distortion model to sample its calibration trace
         // from. It always runs, but with nothing >= 6 bpw around it falls back
         // to the bf16 model, which is far slower — worth flagging up front.
-        if (pf.name === "sc" && turningOn) {
+        if (!hadSc && set.has("sc")) {
           checkSelfcalDonor(document.querySelector(`#tokens-${fieldName} [data-paint-flag="sc"]`));
         }
       });
@@ -617,11 +636,12 @@ function applyTokenColor(token, flags, paintFlags) {
 
 // Accessibility: stripe angle distinguishes the flags without relying on
 // color alone. -hq = horizontal, -sc = diagonal, -frac = the other diagonal
-// (so -sc + -frac tokens cross-hatch).
+// (so -sc + -frac tokens cross-hatch), -yaqa = vertical.
 function stripeAngle(flagName) {
   if (flagName === "hq") return "180deg";
   if (flagName === "sc") return "45deg";
   if (flagName === "frac") return "135deg";
+  if (flagName === "yaqa") return "90deg";
   return "90deg";
 }
 
@@ -745,8 +765,17 @@ function collectArgs() {
       if (field.bpwPaintFlags) {
         const flagState = getBpwFlags(field.name);
         const globalSet = bpwGlobalState[field.name] || new Set();
+        // When a combo toggle (-scp) is active, emit its shorthand flag
+        // instead of redundantly emitting each member (-sc -frac -yaqa).
+        const coveredByCombo = new Set();
+        for (const pf of field.bpwPaintFlags) {
+          if (pf.isGlobal && pf.comboOf && globalSet.has(pf.name)) {
+            for (const m of pf.comboOf) coveredByCombo.add(m);
+          }
+        }
         for (const pf of field.bpwPaintFlags) {
           if (pf.isGlobal) {
+            if (coveredByCombo.has(pf.name)) continue;
             const parentOn = !pf.showWhenGlobal || globalSet.has(pf.showWhenGlobal);
             if (globalSet.has(pf.name) && parentOn) args.push(pf.flag);
             continue;

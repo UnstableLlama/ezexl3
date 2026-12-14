@@ -731,6 +731,24 @@ body.data-splitter-active { cursor: col-resize !important; user-select: none; }
       var(--paint-color) 0px, var(--paint-color) 1px,
       #000 1px, #000 6px);
 }
+.bpw-paint-btn.active[data-paint-flag="yaqa"] {
+  background:
+    repeating-linear-gradient(90deg,
+      var(--paint-color) 0px, var(--paint-color) 1px,
+      #000 1px, #000 6px);
+}
+.bpw-paint-btn.active[data-paint-flag="scp"] {
+  background:
+    repeating-linear-gradient(45deg,
+      #9b6dd6 0px, #9b6dd6 1px,
+      transparent 1px, transparent 6px),
+    repeating-linear-gradient(135deg,
+      #e8c547 0px, #e8c547 1px,
+      transparent 1px, transparent 6px),
+    repeating-linear-gradient(90deg,
+      #2ecc71 0px, #2ecc71 1px,
+      #000 1px, #000 6px);
+}
 /* Token colors are set inline by applyTokenColor in forms.js, so they
    always survive rebuilds. */
 

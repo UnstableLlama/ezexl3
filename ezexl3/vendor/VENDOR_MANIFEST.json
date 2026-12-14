@@ -90,5 +90,9 @@
   "eval/qbench/plot.py": {
     "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/master/eval/qbench/plot.py",
     "sha256": "3df7474a4fa0dcefeb5365407240f0662d1a60f2e4ede5d271b3cc13ae48d919"
+  },
+  "yaqa_hessians.py": {
+    "source": "https://raw.githubusercontent.com/turboderp-org/exllamav3/master/util/yaqa_hessians.py",
+    "sha256": "b43a2c8e794f96ededab07239b20d05203f44f776117f4349f3d8deea6846a53"
   }
 }

@@ -18,6 +18,8 @@ const COMMANDS = {
           { name: "hq", flag: "-hq", label: "-hq", color: "#4a90d9", tooltip: "use on low bpws" },
           { name: "sc", flag: "-sc", label: "-sc", color: "#9b6dd6", isGlobal: true, tooltip: "self-calibrated quants (all bpws, slow) — traces from a 6bpw+ quant if one exists, else the much slower bf16 model" },
           { name: "frac", flag: "-frac", label: "-frac", color: "#e8c547", isGlobal: true, showWhenGlobal: "sc", maxBpw: 4, tooltip: "fractional trellis: -sc recipes may use 1.5/2.5/3.5 bpw tensors (whole bits from 4 up). Only affects bpws ≤ 4; those convert slower" },
+          { name: "yaqa", flag: "-yaqa", label: "-yaqa", color: "#2ecc71", isGlobal: true, tooltip: "YAQA two-sided LDLQ: collects output-side Hessians (yaqa_hessians.py) and converts with -hess (keeps --out_scales auto). Needs -sc or an existing calibration trace (-sct). Dense models only" },
+          { name: "scp", flag: "-scp", label: "-scp", color: "#f97316", isGlobal: true, comboOf: ["sc", "frac", "yaqa"], tooltip: "Self-Calibrated Plus (-sc + -frac + -yaqa): self-calibrated recipe, fractional trellis ≤ 4 bpw, and YAQA two-sided LDLQ" },
         ]
       },
       // Only meaningful while -sc is on, so it stays hidden until then and
@@ -69,6 +71,8 @@ const COMMANDS = {
           { name: "hq", flag: "-hq", label: "-hq", color: "#4a90d9", tooltip: "use on low bpws" },
           { name: "sc", flag: "-sc", label: "-sc", color: "#9b6dd6", isGlobal: true, tooltip: "self-calibrated quants (all bpws, slow) — traces from a 6bpw+ quant if one exists, else the much slower bf16 model" },
           { name: "frac", flag: "-frac", label: "-frac", color: "#e8c547", isGlobal: true, showWhenGlobal: "sc", maxBpw: 4, tooltip: "fractional trellis: -sc recipes may use 1.5/2.5/3.5 bpw tensors (whole bits from 4 up). Only affects bpws ≤ 4; those convert slower" },
+          { name: "yaqa", flag: "-yaqa", label: "-yaqa", color: "#2ecc71", isGlobal: true, tooltip: "YAQA two-sided LDLQ: collects output-side Hessians (yaqa_hessians.py) and converts with -hess (keeps --out_scales auto). Needs -sc or an existing calibration trace (-sct). Dense models only" },
+          { name: "scp", flag: "-scp", label: "-scp", color: "#f97316", isGlobal: true, comboOf: ["sc", "frac", "yaqa"], tooltip: "Self-Calibrated Plus (-sc + -frac + -yaqa): self-calibrated recipe, fractional trellis ≤ 4 bpw, and YAQA two-sided LDLQ" },
         ]
       },
       // Only meaningful while -sc is on, so it stays hidden until then and

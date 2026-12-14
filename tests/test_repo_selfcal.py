@@ -462,6 +462,148 @@ class SelfcalCliWiringTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             cli.main(["repo", "-m", "/tmp/model", "-b", "4", "-vb", "12", "-np"])
 
+    def test_scp_expands_to_sc_frac_and_yaqa(self):
+        with patch("ezexl3.repo.run_repo", return_value=0) as mock_run:
+            rc = cli.main(["repo", "-m", "/tmp/model", "-b", "2,3,4,5,6", "-scp", "-np"])
+        self.assertEqual(rc, 0)
+        kwargs = mock_run.call_args.kwargs
+        self.assertEqual(kwargs["sc_bpws"], {"2", "3", "4", "5", "6"})
+        self.assertEqual(kwargs["frac_bpws"], {"2", "3", "4"})
+        self.assertEqual(kwargs["yaqa_bpws"], {"2", "3", "4", "5", "6"})
+
+    def test_scp_subset_expands_only_listed_bpws(self):
+        with patch("ezexl3.repo.run_repo", return_value=0) as mock_run:
+            rc = cli.main(["repo", "-m", "/tmp/model", "-b", "2,3,5,6", "-scp", "2,5", "-np"])
+        self.assertEqual(rc, 0)
+        kwargs = mock_run.call_args.kwargs
+        self.assertEqual(kwargs["sc_bpws"], {"2", "5"})
+        self.assertEqual(kwargs["frac_bpws"], {"2"})
+        self.assertEqual(kwargs["yaqa_bpws"], {"2", "5"})
+
+    def test_yaqa_without_sc_or_trace_rejected(self):
+        with self.assertRaises(SystemExit):
+            cli.main(["repo", "-m", "/tmp/model", "-b", "3", "-yaqa", "-np"])
+
+    def test_yaqa_with_sc_passes_yaqa_bpws(self):
+        with patch("ezexl3.repo.run_repo", return_value=0) as mock_run:
+            rc = cli.main(["repo", "-m", "/tmp/model", "-b", "2,3,4", "-sc", "2,3", "-yaqa", "-np"])
+        self.assertEqual(rc, 0)
+        kwargs = mock_run.call_args.kwargs
+        self.assertEqual(kwargs["sc_bpws"], {"2", "3"})
+        self.assertEqual(kwargs["yaqa_bpws"], {"2", "3"})
+
+    def test_yaqa_with_sct_works_without_sc(self):
+        with tempfile.TemporaryDirectory() as d:
+            supplied = os.path.join(d, "cal_trace.safetensors")
+            with open(supplied, "w") as f:
+                f.write("stub")
+            with patch("ezexl3.repo.run_repo", return_value=0) as mock_run:
+                rc = cli.main(["repo", "-m", "/tmp/model", "-b", "3,4", "-yaqa", "-sct", supplied, "-np"])
+        self.assertEqual(rc, 0)
+        kwargs = mock_run.call_args.kwargs
+        self.assertEqual(kwargs["sc_bpws"], set())
+        self.assertEqual(kwargs["yaqa_bpws"], {"3", "4"})
+        self.assertEqual(kwargs["sc_trace"], supplied)
+
+
+class YaqaStageTests(unittest.TestCase):
+    def test_ensure_yaqa_hessians_runs_once_and_caches(self):
+        with tempfile.TemporaryDirectory() as model_dir:
+            trace_st = os.path.join(model_dir, "cal_trace.safetensors")
+            with open(trace_st, "w") as f:
+                f.write("stub")
+            calls = []
+
+            def fake_run(cmd, env_extra=None, log_path=None):
+                calls.append({"cmd": cmd, "env": env_extra, "log": log_path})
+
+            out_dir = repo_selfcal.ensure_yaqa_hessians(
+                model_dir=model_dir,
+                trace_st=trace_st,
+                devices=[1, 2],
+                write_logs=False,
+                run_script_fn=fake_run,
+                check_support_fn=lambda: None,
+            )
+            self.assertEqual(out_dir, os.path.join(os.path.abspath(model_dir), "selfcal", "yaqa_hessians"))
+            self.assertEqual(len(calls), 1)
+            cmd = calls[0]["cmd"]
+            self.assertEqual(os.path.basename(cmd[1]), "yaqa_hessians.py")
+            self.assertEqual(cmd[cmd.index("-m") + 1], os.path.abspath(model_dir))
+            self.assertEqual(cmd[cmd.index("-c") + 1], trace_st)
+            self.assertEqual(cmd[cmd.index("-o") + 1], out_dir)
+            self.assertEqual(cmd[cmd.index("-d") + 1], "0,1")
+            self.assertIn("--tf32", cmd)
+            self.assertEqual(calls[0]["env"], {"CUDA_VISIBLE_DEVICES": "1,2"})
+
+            # Second call hits .done marker and skips running the script
+            out_dir2 = repo_selfcal.ensure_yaqa_hessians(
+                model_dir=model_dir,
+                trace_st=trace_st,
+                devices=[1, 2],
+                write_logs=False,
+                run_script_fn=fake_run,
+                check_support_fn=lambda: None,
+            )
+            self.assertEqual(out_dir2, out_dir)
+            self.assertEqual(len(calls), 1)
+
+    def test_selfcal_stage_with_yaqa_passes_hess_and_keeps_auto_out_scales(self):
+        with tempfile.TemporaryDirectory() as model_dir:
+            script_calls = []
+            quant_calls = []
+
+            def fake_run_script(cmd, env_extra=None, log_path=None):
+                script_calls.append({"cmd": cmd, "env": env_extra})
+
+            def fake_quant_one(mdir, bpw, forwarded, out_tmpl, w_tmpl):
+                quant_calls.append({"bpw": bpw, "forwarded": forwarded})
+                return True
+
+            repo_selfcal.run_selfcal_stage(
+                model_dir=model_dir,
+                sc_bpws=["2.5", "4"],
+                devices=[0],
+                forwarded_for_bpw=lambda b: ["-d", "0"],
+                write_logs=False,
+                frac_bpws={"2.5", "4"},
+                yaqa_bpws={"2.5"},
+                run_script_fn=fake_run_script,
+                quant_one_fn=fake_quant_one,
+                check_support_fn=lambda: None,
+                check_yaqa_support_fn=lambda: None,
+                mtp_available_fn=lambda donor: False,
+            )
+
+            yaqa_calls = [c for c in script_calls if os.path.basename(c["cmd"][1]) == "yaqa_hessians.py"]
+            self.assertEqual(len(yaqa_calls), 1)
+            expected_hess = os.path.join(os.path.abspath(model_dir), "selfcal", "yaqa_hessians")
+
+            by_bpw = {c["bpw"]: c["forwarded"] for c in quant_calls}
+            self.assertIn("-hess", by_bpw["2.5"])
+            self.assertEqual(by_bpw["2.5"][by_bpw["2.5"].index("-hess") + 1], expected_hess)
+            self.assertNotIn("--out_scales", by_bpw["2.5"])
+            self.assertNotIn("-hess", by_bpw["4"])
+
+    def test_selfcal_stage_skips_yaqa_when_yaqa_bpws_already_exist(self):
+        with tempfile.TemporaryDirectory() as model_dir:
+            _make_quant_dir(model_dir, "3")
+            script_calls = []
+            repo_selfcal.run_selfcal_stage(
+                model_dir=model_dir,
+                sc_bpws=["3"],
+                devices=[0],
+                forwarded_for_bpw=lambda b: ["-d", "0"],
+                write_logs=False,
+                yaqa_bpws={"3"},
+                run_script_fn=lambda cmd, env_extra=None, log_path=None: script_calls.append(cmd),
+                quant_one_fn=lambda *a, **kw: True,
+                check_support_fn=lambda: None,
+                check_yaqa_support_fn=lambda: None,
+                mtp_available_fn=lambda donor: False,
+            )
+            self.assertFalse(any(os.path.basename(c[1]) == "yaqa_hessians.py" for c in script_calls))
+
 
 if __name__ == "__main__":
     unittest.main()

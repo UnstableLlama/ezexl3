@@ -303,6 +303,17 @@ def build_parser() -> argparse.ArgumentParser:
                                 "Only affects -sc BPWs <= 4. Requires exllamav3 >= 1.5.1. "
                                 "Bare flag applies to all -sc BPWs; with args applies to listed BPWs only. "
                                 "Example: -sc -frac")
+        p_sub.add_argument("-yaqa", nargs="*", default=None,
+                           help="YAQA two-sided LDLQ: collects output-side Hessians via "
+                                "yaqa_hessians.py and passes -hess to convert (keeps --out_scales auto). "
+                                "Needs a calibration trace from -sc (or -scp) or -sct. "
+                                "Requires exllamav3 >= 1.5.1. Bare flag applies to all eligible BPWs; "
+                                "with args applies to listed BPWs only. Example: -sc -yaqa")
+        p_sub.add_argument("-scp", nargs="*", default=None,
+                           help="Self-Calibrated Plus: shorthand for -sc + -frac + -yaqa "
+                                "(self-calibrated recipe, fractional trellis <= 4 bpw, and YAQA "
+                                "two-sided LDLQ). Bare flag applies to all BPWs; with args applies "
+                                "to listed BPWs only. Example: -scp")
         p_sub.add_argument("-opt", nargs="*", default=None,
                            help="Use optimized quantization pipeline for fractional BPWs. "
                                 "Compares neighboring integer quants to find optimal mix. "
@@ -407,6 +418,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Fractional trellis rates for -sc quants (1.5/2.5/3.5 bpw tensors, whole "
                         "bits from 4 up). Only affects -sc BPWs <= 4; requires exllamav3 >= 1.5.1. "
                         "Bare flag applies to all -sc BPWs; with args applies to listed BPWs only.")
+    q.add_argument("-yaqa", nargs="*", default=None,
+                   help="YAQA two-sided LDLQ (collects output-side Hessians via yaqa_hessians.py "
+                        "and passes -hess to convert; keeps --out_scales auto). Needs a calibration "
+                        "trace from -sc (or -scp) or -sct. Requires exllamav3 >= 1.5.1. "
+                        "Bare flag applies to all eligible BPWs; with args applies to listed BPWs only.")
+    q.add_argument("-scp", nargs="*", default=None,
+                   help="Self-Calibrated Plus: shorthand for -sc + -frac + -yaqa. "
+                        "Bare flag applies to all BPWs; with args applies to listed BPWs only.")
     q.add_argument("-opt", nargs="*", default=None,
                    help="Use optimized quantization pipeline for fractional BPWs. "
                         "Only applies to fractional BPWs. "
@@ -685,10 +704,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     device_ratios_str = ",".join(device_ratios) if device_ratios else None
     layers = _parse_layers(getattr(args, "layers", 2)) if hasattr(args, "layers") else 2
 
-    # Build per-BPW flag sets from -hq, -hb8, -sc, and -opt
+    # Build per-BPW flag sets from -hq, -hb8, -sc, -yaqa, -scp, and -opt
     hq_bpws = _parse_per_bpw_flag(getattr(args, "hq", None), args.bpws)
     hb8_bpws = _parse_per_bpw_flag(getattr(args, "hb8", None), args.bpws)
     sc_bpws = _parse_per_bpw_flag(getattr(args, "sc", None), args.bpws)
+    yaqa_bpws = _parse_per_bpw_flag(getattr(args, "yaqa", None), args.bpws)
+    scp_bpws = _parse_per_bpw_flag(getattr(args, "scp", None), args.bpws)
     opt_bpws = _parse_per_bpw_flag(getattr(args, "opt", None), args.bpws)
     # -opt only applies to fractional BPWs; silently drop any integers
     opt_bpws = {b for b in opt_bpws if "." in b}
@@ -706,10 +727,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         if "-cd" not in pt.quant_args and "--cal_data" not in pt.quant_args:
             pt.quant_args = list(pt.quant_args) + ["-cd", sc_trace]
     frac_bpws = _parse_per_bpw_flag(getattr(args, "frac", None), args.bpws)
+    # -scp is shorthand for -sc + -frac + -yaqa on the selected BPWs
+    if scp_bpws:
+        sc_bpws = sc_bpws | scp_bpws
+        frac_bpws = frac_bpws | scp_bpws
+        yaqa_bpws = yaqa_bpws | scp_bpws
     if frac_bpws and not sc_bpws:
         raise SystemExit("-frac only applies to self-calibrated quants; add -sc.")
     # Half-integer trellis rates only exist below 4 bpw, and only -sc recipes use them
     frac_bpws = {b for b in frac_bpws if b in sc_bpws and repo_selfcal.frac_applies(b)}
+    if yaqa_bpws and not sc_bpws and not sc_trace:
+        raise SystemExit("-yaqa requires a calibration trace: add -sc (or -scp) or pass -sct <trace>.")
+    if yaqa_bpws and not sc_trace:
+        yaqa_bpws = {b for b in yaqa_bpws if b in sc_bpws}
 
     conflict = {b for b in sc_bpws if b in opt_bpws}
     if conflict:
@@ -826,6 +856,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     sc_donor=getattr(args, "sc_donor", None),
                     sc_trace=sc_trace,
                     frac_bpws=frac_bpws,
+                    yaqa_bpws=yaqa_bpws,
                     head_bits=head_bits,
                 )
                 if rc != 0:
@@ -869,6 +900,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             if support_err:
                 print(f"Error: {support_err}")
                 return 1
+        if yaqa_bpws:
+            yaqa_err = repo_selfcal.check_yaqa_support()
+            if yaqa_err:
+                print(f"Error: {yaqa_err}")
+                return 1
 
         all_requested = set(bpw_plan["requested_integers"] + bpw_plan.get("requested_optimizeds", []))
         # Also exclude standard fractional BPWs (in quant queue but explicitly requested)
@@ -880,11 +916,26 @@ def main(argv: Optional[List[str]] = None) -> int:
                 + ", ".join(auto_added)
             )
 
+        from ezexl3.repo_plan import _normalize_bpw_str
+        norm_yaqa = {_normalize_bpw_str(b) for b in yaqa_bpws}
         failed_models: List[str] = []
         for model_dir in args.models:
             print(f"\nQuantizing model: {model_dir}")
             try:
-                rc = run_quant_stage(
+                plain_yaqa_dir = None
+                if (
+                    not args.dry
+                    and sc_trace
+                    and norm_yaqa
+                    and any(_normalize_bpw_str(b) in norm_yaqa for b in quant_bpws)
+                ):
+                    plain_yaqa_dir = repo_selfcal.ensure_yaqa_hessians(
+                        model_dir=os.path.abspath(model_dir),
+                        trace_st=sc_trace,
+                        devices=devices_i,
+                        write_logs=not args.no_logs,
+                    )
+                quant_kwargs = dict(
                     model_dir=model_dir,
                     bpws=quant_bpws,
                     devices=devices_i,
@@ -898,6 +949,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     hq_bpws=hq_bpws,
                     hb8_bpws=hb8_bpws,
                 )
+                if plain_yaqa_dir:
+                    quant_kwargs["yaqa_bpws"] = yaqa_bpws
+                    quant_kwargs["yaqa_hessians_dir"] = plain_yaqa_dir
+                rc = run_quant_stage(**quant_kwargs)
                 if rc != 0:
                     failed_models.append(model_dir)
                     continue
@@ -916,6 +971,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         trace_donor=getattr(args, "sc_donor", None),
                         trace=sc_trace,
                         frac_bpws=frac_bpws,
+                        yaqa_bpws=yaqa_bpws,
                     )
 
                 if optimized_bpws and not args.dry:
